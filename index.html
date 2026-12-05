@@ -7,7 +7,6 @@
     <meta name="description" content="Design your pair: an interactive 3D sneaker configurator for the fictional brand Stride Studio." />
     <meta name="theme-color" content="#ECECEE" />
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='18' fill='%23111214'/%3E%3Cpath d='M18 40c8-1 14-6 18-14l10 4-4 10H18z' fill='%23fff'/%3E%3C/svg%3E" />
-    <link rel="preload" href="/models/MaterialsVariantsShoe.glb" as="fetch" type="model/gltf-binary" crossorigin />
   </head>
   <body>
     <a class="skip-link" href="#stage">Skip to configurator</a>
@@ -20,8 +19,9 @@
         <a href="#support">Support</a>
       </nav>
       <div class="capsule">
-        <button type="button" class="icon-btn" aria-label="Cart (demo)">
+        <button type="button" class="icon-btn" aria-label="Bag (demo)">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8h12l-1 12H7L6 8Z" /><path d="M9 8V7a3 3 0 0 1 6 0v1" /></svg>
+          <span class="bag-count" aria-hidden="true" hidden>0</span>
         </button>
         <span class="capsule-sep" aria-hidden="true"></span>
         <button type="button" class="icon-btn" aria-label="Account (demo)">
@@ -33,8 +33,8 @@
     <main class="configurator" data-tone="dark">
       <section class="stage" id="stage" aria-labelledby="headline">
         <div class="stage-bg" aria-hidden="true">
-          <div class="bg-layer is-active"></div>
-          <div class="bg-layer"></div>
+          <div class="bg-layer bg-base"></div>
+          <div class="bg-layer bg-wipe"></div>
         </div>
 
         <div class="headline-wrap">
@@ -48,10 +48,29 @@
             </span>
             Design your pair
           </p>
-          <h1 class="headline" id="headline"><span>RUNNER</span> <span>01</span></h1>
+          <h1 class="headline" id="headline" aria-label="Runner 01">
+            <span class="hl-line" aria-hidden="true">RUNNER</span>
+            <span class="hl-line" aria-hidden="true">01</span>
+          </h1>
         </div>
 
         <div class="canvas-host"></div>
+
+        <div class="hotspots" aria-label="Product details">
+          <svg class="leaders" aria-hidden="true"><line /><line /><line /></svg>
+          <div class="hotspot" data-hotspot="0">
+            <button type="button" class="hs-dot" aria-label="Heel lock: stable fit. Show detail"><span></span></button>
+            <p class="hs-label glass" aria-hidden="true"><strong>Heel lock</strong> <span>stable fit</span></p>
+          </div>
+          <div class="hotspot" data-hotspot="1">
+            <button type="button" class="hs-dot" aria-label="Knit upper: breathable. Show detail"><span></span></button>
+            <p class="hs-label glass" aria-hidden="true"><strong>Knit upper</strong> <span>breathable</span></p>
+          </div>
+          <div class="hotspot" data-hotspot="2">
+            <button type="button" class="hs-dot" aria-label="Foam sole: soft landing. Show detail"><span></span></button>
+            <p class="hs-label glass" aria-hidden="true"><strong>Foam sole</strong> <span>soft landing</span></p>
+          </div>
+        </div>
 
         <div class="loader" role="progressbar" aria-label="Loading 3D model" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <svg class="loader-ring" viewBox="0 0 40 40" aria-hidden="true">
@@ -76,18 +95,26 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 19h8M8 19c-1-4-1-9 1-12 1.5-1.5 4.5-1.5 6 0 2 3 2 8 1 12" /></svg>
           <span class="view-label">Front</span>
         </button>
-        <button type="button" class="view-btn glass" data-view="top" aria-label="Top view">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="12" rx="9" ry="4.5" /><path d="M12 9.5v5" /></svg>
-          <span class="view-label">Top</span>
+        <button type="button" class="view-btn glass" data-view="sole" aria-label="Sole view">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 20c-2-3-2.5-9-.5-13.5C8.6 3 13 2.5 15.5 5c2.4 2.6 2.2 9.5.5 13.5-1 2.2-7 3.6-8.5 1.5Z" /><path d="M9 9.5h6M8.5 13h7M9 16.5h5.5" /></svg>
+          <span class="view-label">Sole</span>
         </button>
         <button type="button" class="view-btn glass" data-view="back" aria-label="Back view">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 19h8M8 19c-.5-3-.5-7 .5-10M16 19c.5-3 .5-7-.5-10M8.5 9h7M10 5.5h4l1.5 3.5h-7z" /></svg>
           <span class="view-label">Back</span>
         </button>
+        <span class="views-sep" aria-hidden="true"></span>
+        <button type="button" class="view-btn glass" id="reset-view" aria-label="Reset view" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3M4.5 4.5v3.8h3.8" /></svg>
+          <span class="view-label">Reset</span>
+        </button>
       </nav>
 
       <div class="card card-swatches glass">
-        <p class="card-label" id="colorway-label">Colorway</p>
+        <div class="card-head">
+          <p class="card-label" id="colorway-label">Colorway</p>
+          <p class="card-meta"><span id="variant-count">3</span> options</p>
+        </div>
         <div class="swatches" role="radiogroup" aria-labelledby="colorway-label">
           <span class="swatch-placeholder" aria-hidden="true"></span>
           <span class="swatch-placeholder" aria-hidden="true"></span>
@@ -96,26 +123,27 @@
       </div>
 
       <div class="card card-buy glass">
-        <div class="buy-info">
-          <h2 class="product-name">Stride Runner 01</h2>
-          <p class="price">€149 <span class="tag">Demo</span></p>
-        </div>
+        <p class="card-label">Everyday runner · Unisex</p>
+        <h2 class="product-name">Stride Runner 01</h2>
+        <p class="price">€149 <span class="tag">Demo</span></p>
         <div class="actions">
-          <button type="button" class="btn btn-primary" id="save-image" disabled>
+          <button type="button" class="btn btn-primary" id="add-to-bag" disabled>Add to bag</button>
+          <button type="button" class="btn btn-secondary" id="save-image" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" /></svg>
             Save image
           </button>
-          <button type="button" class="btn btn-text" id="reset-view" disabled>Reset view</button>
         </div>
       </div>
     </main>
+
+    <div class="toast" role="status" aria-live="polite"></div>
 
     <footer class="site-footer">
       <p>Demo project by Vezmo – fictional brand. Not a real product or shop.</p>
       <p>
         3D model: <a href="https://github.com/KhronosGroup/glTF-Sample-Assets/tree/main/Models/MaterialsVariantsShoe" rel="noopener">“Materials Variants Shoe”</a>
         © 2021 Shopify, licensed under <a href="https://creativecommons.org/licenses/by/4.0/" rel="noopener license">CC BY 4.0</a>,
-        via Khronos glTF Sample Assets. Unmodified (scaled and lit at runtime).
+        via Khronos glTF Sample Assets. Modified: optimized (mesh compression, resized WebP textures).
       </p>
       <p><a href="https://www.upwork.com/freelancers/~017030e785d6df20cd" rel="noopener">Hire me on Upwork</a></p>
     </footer>

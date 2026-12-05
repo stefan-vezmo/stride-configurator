@@ -1,58 +1,100 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
 import { HorizontalBlurShader } from 'three/addons/shaders/HorizontalBlurShader.js';
 import { VerticalBlurShader } from 'three/addons/shaders/VerticalBlurShader.js';
 
-// ---- Scene constants (world units, shoe is normalised to SHOE_LEN long) ----
+// ---- World constants. The shoe is normalised to SHOE_LEN (≈ 30 cm real) → 1 cm ≈ 0.077 units.
 const SHOE_LEN = 2.3;
-const PED_R = 1.55;
-const PED_H = 0.46;
-const FOV = 26;
-const TARGET = new THREE.Vector3(0, 0.3, 0);
+const DISC_R = SHOE_LEN * 0.8; // diameter = 1.6 × shoe length
+const DISC_H = 0.09;
+const FLOAT = 0.155; // ≈ 2 cm above the disc
+const HOVER_AMP = 0.023; // ±3 mm → 6 mm travel
+const HOVER_PERIOD = 4;
+const IDLE_PERIOD = 40; // one turn per 40 s
+const IDLE_RESUME_MS = 4000;
+const FOV = 18; // long lens: flatter, product-photo perspective
+const PARALLAX_MAX = THREE.MathUtils.degToRad(3);
 const TAU = Math.PI * 2;
 
-/** Camera presets as spherical angles around the target (theta: azimuth from +Z, phi: polar from +Y). */
+/** Camera presets (theta: azimuth from +Z, toe points +X; phi: polar angle from +Y). */
 export const VIEWS = {
-  hero: { theta: -0.62, phi: 1.24, zoom: 1 },
-  side: { theta: 0, phi: 1.4, zoom: 1 },
-  front: { theta: Math.PI / 2, phi: 1.36, zoom: 0.92 },
-  back: { theta: -Math.PI / 2, phi: 1.36, zoom: 0.92 },
-  top: { theta: 0, phi: 0.14, zoom: 1.02 },
+  hero: { theta: -0.55, phi: 1.43, zoom: 1 },
+  side: { theta: 0, phi: 1.44, zoom: 1 },
+  front: { theta: Math.PI / 2, phi: 1.32, zoom: 0.92 },
+  back: { theta: -Math.PI / 2, phi: 1.32, zoom: 0.92 },
+  sole: { theta: 0, phi: 1.5, zoom: 0.98, pose: 'sole' },
 };
 
-const easings = {
-  inOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
-  inOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
-  outCubic: (t) => 1 - Math.pow(1 - t, 3),
+/** Shoe poses: the Sole view lifts the shoe and rolls it so the outsole faces the camera. */
+const POSES = {
+  rest: { lift: 0, tilt: 0 },
+  sole: { lift: 0.62, tilt: -1.2 },
 };
+
+/** Hotspots: rays (in shoe-centred space) that find surface points on the mesh. */
+const HOTSPOTS = [
+  { id: 'heel', origin: [-4, 0.02, 0], dir: [1, 0, 0] },
+  { id: 'knit', origin: [0.35, 0.14, 4], dir: [0, 0, -1] },
+  { id: 'sole', origin: [0.15, -0.44, 4], dir: [0, 0, -1] },
+];
+
+const ease = {
+  inOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
+  outCubic: (t) => 1 - Math.pow(1 - t, 3),
+  inOutSine: (t) => -(Math.cos(Math.PI * t) - 1) / 2,
+};
+
+/** Damped spring step response (zeta < 1 → ~2% overshoot, soft settle, no bounce). */
+function spring(t, zeta = 0.78, omega = 10) {
+  const wd = omega * Math.sqrt(1 - zeta * zeta);
+  return 1 - Math.exp(-zeta * omega * t) * (Math.cos(wd * t) + ((zeta * omega) / wd) * Math.sin(wd * t));
+}
 
 const wrapAngle = (a) => {
   a = (a + Math.PI) % TAU;
   if (a < 0) a += TAU;
   return a - Math.PI;
 };
-
+const clamp = THREE.MathUtils.clamp;
 const _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
 
 export class Configurator {
   /**
-   * @param {HTMLElement} host element the canvas is appended to (fills the stage)
-   * @param {{ isMobile: boolean, reducedMotion: () => boolean, onInteract?: () => void }} opts
+   * @param {HTMLElement} host absolutely-positioned element filling the stage
+   * @param {{ isPhone: boolean, finePointer: boolean, reducedMotion: () => boolean,
+   *           onInteract?: () => void, onRender?: () => void, onLayout?: () => void,
+   *           onParallax?: (x: number, y: number) => void }} opts
    */
   constructor(host, opts) {
     this.host = host;
     this.opts = opts;
     this.tweens = new Set();
     this.raf = 0;
+    this.last = 0;
+    this.time = 0;
+    this.onScreen = true;
     this.variants = [];
-    this.currentVariant = -1;
     this.fit = 8;
+    this.restY = 0.75;
 
-    // Renderer: transparent so the HTML headline + CSS gradient show through.
+    // Animated state
+    this.drop = 0;
+    this.spinLift = 0;
+    this.pose = { ...POSES.rest };
+    this.poseName = 'rest';
+    this.hoverWeight = 0;
+    this.idle = { enabled: false, mode: 'free', resumeAt: 0, weight: 0, dragging: false };
+    this.parallax = { x: 0, y: 0, tx: 0, ty: 0 };
+    this.hotspotsReady = false;
+
+    // ---------------------------------------------------------------- renderer
     const renderer = (this.renderer = new THREE.WebGLRenderer({
-      antialias: !opts.isMobile,
+      antialias: !opts.isPhone,
       alpha: true,
       powerPreference: 'high-performance',
     }));
@@ -60,8 +102,7 @@ export class Configurator {
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.0;
-    this.maxPixelRatio = opts.isMobile ? 1.5 : 2;
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, this.maxPixelRatio));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, opts.isPhone ? 1.5 : 2));
     const canvas = renderer.domElement;
     canvas.tabIndex = 0;
     canvas.setAttribute('role', 'img');
@@ -74,169 +115,279 @@ export class Configurator {
     const scene = (this.scene = new THREE.Scene());
     const pmrem = new THREE.PMREMGenerator(renderer);
     scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    scene.environmentIntensity = 0.9;
+    scene.environmentIntensity = 0.5;
     pmrem.dispose();
-
-    const key = new THREE.DirectionalLight(0xffffff, 1.4);
-    key.position.set(-2.5, 6, 4);
-    scene.add(key);
 
     this.camera = new THREE.PerspectiveCamera(FOV, 1, 0.1, 100);
 
-    // Pedestal: lathe profile = cylinder with a small rounded top edge.
-    const pts = [new THREE.Vector2(0, -PED_H), new THREE.Vector2(PED_R, -PED_H)];
-    const fr = 0.05;
-    for (let i = 0; i <= 10; i++) {
-      const a = (i / 10) * (Math.PI / 2);
-      pts.push(new THREE.Vector2(PED_R - fr + Math.cos(a) * fr, -fr + Math.sin(a) * fr));
-    }
-    pts.push(new THREE.Vector2(0, 0));
-    this.pedestalMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.92, metalness: 0 });
-    const pedestal = new THREE.Mesh(new THREE.LatheGeometry(pts, 128), this.pedestalMat);
-    scene.add(pedestal);
+    // ---------------------------------------------------------------- 3-point studio light
+    // Re-placed relative to the camera every frame, so the rim always outlines the silhouette.
+    this.focus = new THREE.Object3D();
+    scene.add(this.focus);
+    const mk = (color, intensity) => {
+      const l = new THREE.DirectionalLight(color, intensity);
+      l.target = this.focus;
+      scene.add(l);
+      return l;
+    };
+    this.keyLight = mk(0xfff3e6, 2.1);
+    this.fillLight = mk(0xdfe9ff, 0.45);
+    this.rimLight = mk(0xb9d6ff, 3.2);
 
-    // Controls
+    // ---------------------------------------------------------------- pedestal disc
+    const fr = 0.03;
+    const pts = [new THREE.Vector2(0.001, -DISC_H), new THREE.Vector2(DISC_R * 0.975, -DISC_H)];
+    for (let i = 0; i <= 8; i++) {
+      const a = (i / 8) * (Math.PI / 2);
+      pts.push(new THREE.Vector2(DISC_R - fr + Math.cos(a) * fr, -fr + Math.sin(a) * fr));
+    }
+    pts.push(new THREE.Vector2(DISC_R * 0.5, 0), new THREE.Vector2(0.001, 0));
+    // Satin: soft sheen, weak environment term so it keeps the stage colour at grazing angles.
+    this.discMat = new THREE.MeshPhysicalMaterial({
+      color: 0x335566,
+      roughness: 0.55,
+      metalness: 0,
+      specularIntensity: 0.12,
+      envMapIntensity: 0.35, // no sheen: at this grazing angle it washes the disc out
+    });
+    this.disc = new THREE.Mesh(new THREE.LatheGeometry(pts, 160), this.discMat);
+    scene.add(this.disc);
+
+    // Thin bright edge highlight
+    this.rimMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, toneMapped: false });
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(DISC_R - fr * 0.35, 0.0065, 6, 220), this.rimMat);
+    rim.rotation.x = Math.PI / 2;
+    rim.position.y = -fr * 0.35;
+    scene.add(rim);
+
+    // Baked soft shadow of the disc on the floor (all devices)
+    this.floorShadow = new THREE.Mesh(
+      new THREE.PlaneGeometry(DISC_R * 3, DISC_R * 3).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({
+        color: 0x000000,
+        map: radialTexture([[0, 0.55], [0.4, 0.34], [0.6, 0.08], [1, 0]]),
+        transparent: true,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
+    this.floorShadow.position.y = -DISC_H - 0.001;
+    this.floorShadow.renderOrder = 2;
+    scene.add(this.floorShadow);
+
+    // Soft mirrored floor (desktop only)
+    if (!opts.isPhone) {
+      this.reflector = new Reflector(new THREE.CircleGeometry(DISC_R * 2.1, 96), {
+        textureWidth: 512,
+        textureHeight: 512,
+        clipBias: 0.003,
+        shader: FadedReflectorShader,
+      });
+      this.reflector.rotation.x = -Math.PI / 2;
+      this.reflector.position.y = -DISC_H - 0.002;
+      this.reflector.material.transparent = true;
+      this.reflector.material.depthWrite = false;
+      this.reflector.material.uniforms.radius.value = DISC_R * 2.1;
+      this.reflector.renderOrder = 1;
+      scene.add(this.reflector);
+    }
+
+    // Light ring that pulses outward on the disc
+    this.ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.985, 1, 160).rotateX(-Math.PI / 2),
+      new THREE.MeshBasicMaterial({
+        color: 0xffffff,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
+    this.ring.position.y = 0.004;
+    this.ring.renderOrder = 3;
+    this.ring.visible = false;
+    scene.add(this.ring);
+
+    // ---------------------------------------------------------------- shoe rig
+    // rig (height) > spinner (variant spin) > tilter (sole pose) > model
+    this.rig = new THREE.Group();
+    this.spinner = new THREE.Group();
+    this.tilter = new THREE.Group();
+    this.rig.add(this.spinner);
+    this.spinner.add(this.tilter);
+    this.rig.visible = false;
+    scene.add(this.rig);
+
+    // ---------------------------------------------------------------- controls
     const controls = (this.controls = new OrbitControls(this.camera, canvas));
-    controls.target.copy(TARGET);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.enablePan = false;
     controls.rotateSpeed = 0.75;
     controls.zoomSpeed = 0.7;
-    controls.minPolarAngle = 0.12;
-    controls.maxPolarAngle = Math.PI / 2 - 0.03; // never below the pedestal top
+    controls.minPolarAngle = 0.35;
+    controls.maxPolarAngle = Math.PI / 2 - 0.03; // never below the disc
+    controls.target.set(0, this.restY, 0);
     controls.addEventListener('change', () => this.requestRender());
-    controls.addEventListener('start', () => this.interact());
-
+    controls.addEventListener('start', () => {
+      this.idle.dragging = true;
+      this.idle.mode = 'free';
+      this.parallax.tx = this.parallax.ty = 0;
+      this.interact();
+    });
+    controls.addEventListener('end', () => {
+      this.idle.dragging = false;
+      this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
+      this.requestRender();
+    });
     canvas.addEventListener('keydown', (e) => this.onKey(e));
+
+    // Cursor parallax (desktop, fine pointer only)
+    if (opts.finePointer) {
+      window.addEventListener('pointermove', (e) => {
+        if (this.opts.reducedMotion() || this.idle.dragging) return;
+        const r = this.host.getBoundingClientRect();
+        this.parallax.tx = clamp(((e.clientX - r.left) / r.width) * 2 - 1, -1, 1);
+        this.parallax.ty = clamp(((e.clientY - r.top) / r.height) * 2 - 1, -1, 1);
+        this.requestRender();
+      });
+      document.documentElement.addEventListener('pointerleave', () => {
+        this.parallax.tx = this.parallax.ty = 0;
+        this.requestRender();
+      });
+    }
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
     this.resizeObserver.observe(host);
-    this.resize(true);
-
+    new IntersectionObserver(([e]) => {
+      this.onScreen = e.isIntersecting;
+      if (this.onScreen) this.requestRender();
+      else this.stopLoop();
+    }).observe(host);
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        cancelAnimationFrame(this.raf);
-        this.raf = 0;
-      } else {
-        this.requestRender();
-      }
+      if (document.hidden) this.stopLoop();
+      else this.requestRender();
     });
+    this.resize(true);
   }
 
-  // ---------------------------------------------------------------- loading
+  // ================================================================ loading
   async load(url, onProgress) {
     const loader = new GLTFLoader();
+    loader.setMeshoptDecoder(MeshoptDecoder);
     const gltf = await loader.loadAsync(url, (e) => {
       if (onProgress) onProgress(e.lengthComputable && e.total ? e.loaded / e.total : null);
     });
-    this.parser = gltf.parser;
-    const ext = gltf.userData.gltfExtensions?.KHR_materials_variants;
-    const variantDefs = ext?.variants ?? [];
+    const parser = gltf.parser;
+    const variantDefs = gltf.userData.gltfExtensions?.KHR_materials_variants?.variants ?? [];
 
-    const root = gltf.scene;
-    // Normalise: longest horizontal side = SHOE_LEN, centred, sole on y = 0.
-    const box = new THREE.Box3().setFromObject(root);
+    // Normalise: length SHOE_LEN, centred on the origin (so tilt/spin pivot around the middle).
+    const model = gltf.scene;
+    const box = new THREE.Box3().setFromObject(model);
     const size = box.getSize(new THREE.Vector3());
-    root.scale.multiplyScalar(SHOE_LEN / Math.max(size.x, size.z));
-    root.updateMatrixWorld(true);
-    box.setFromObject(root);
-    const c = box.getCenter(new THREE.Vector3());
-    root.position.x -= c.x;
-    root.position.z -= c.z;
-    root.position.y -= box.min.y;
-    this.shoe = root;
+    model.scale.multiplyScalar(SHOE_LEN / Math.max(size.x, size.z));
+    model.updateMatrixWorld(true);
+    box.setFromObject(model);
+    model.position.sub(box.getCenter(new THREE.Vector3()));
+    this.shoeHeight = box.max.y - box.min.y;
+    this.restY = FLOAT + this.shoeHeight / 2;
+    this.tilter.add(model);
+    this.model = model;
 
     this.meshes = [];
-    root.traverse((o) => {
+    model.traverse((o) => {
       if (!o.isMesh) return;
       const def = o.userData.gltfExtensions?.KHR_materials_variants;
-      o.userData.originalMaterial = o.material;
-      if (def) this.meshes.push({ mesh: o, mappings: def.mappings });
+      if (def) this.meshes.push({ mesh: o, mappings: def.mappings, mats: [] });
     });
 
-    // Resolve every variant material up front so switching is instant.
-    this.variants = await Promise.all(
-      variantDefs.map(async (v, index) => {
-        const mats = await Promise.all(
-          this.meshes.map(({ mappings }) => {
-            const m = mappings.find((mp) => mp.variants.includes(index));
-            return m ? this.parser.getDependency('material', m.material) : null;
-          })
-        );
-        const main = mats.find(Boolean);
-        return { index, name: v.name, color: mainColorOf(main) };
-      })
-    );
-    for (const v of this.variants) await this.applyVariant(v.index, false);
+    // Resolve all variant materials once → switching is synchronous (needed mid-spin).
+    for (let i = 0; i < variantDefs.length; i++) {
+      for (const m of this.meshes) {
+        const mp = m.mappings.find((x) => x.variants.includes(i));
+        if (!mp) continue;
+        m.mesh.material = await parser.getDependency('material', mp.material);
+        parser.assignFinalMaterial(m.mesh);
+        m.mats[i] = m.mesh.material;
+      }
+    }
+    this.variants = variantDefs.map((v, i) => ({
+      index: i,
+      name: v.name,
+      color: mainColorOf(this.meshes.map((m) => m.mats[i]).find(Boolean)),
+    }));
+    for (const m of this.meshes) for (const mat of m.mats) if (mat?.map) this.renderer.initTexture(mat.map);
 
-    this.scene.add(root);
+    // Highest vertex (heel tab) – used to place the headline relative to the shoe.
+    this.topPoint = highestPoint(model);
+    this.localBox = new THREE.Box3().setFromObject(model);
+
+    this.findHotspots();
     this.bakeContactShadow();
-    if (this.variants.length) await this.applyVariant(0, false);
+    this.applyVariant(0);
+    this.rig.position.y = this.restY;
+    this.controls.target.set(0, this.restY, 0);
+    this.resize(true);
     await this.renderer.compileAsync(this.scene, this.camera);
+    this.rig.visible = true;
+  }
+
+  applyVariant(index) {
+    this.currentVariant = index;
+    for (const m of this.meshes) if (m.mats[index]) m.mesh.material = m.mats[index];
     this.requestRender();
   }
 
-  async applyVariant(index, render = true) {
-    this.currentVariant = index;
-    await Promise.all(
-      this.meshes.map(async ({ mesh, mappings }) => {
-        const m = mappings.find((mp) => mp.variants.includes(index));
-        if (m) {
-          mesh.material = await this.parser.getDependency('material', m.material);
-          this.parser.assignFinalMaterial(mesh);
-          if (mesh.material.map) this.renderer.initTexture(mesh.material.map);
-        } else {
-          mesh.material = mesh.userData.originalMaterial;
-        }
-      })
-    );
-    if (render) this.requestRender();
+  findHotspots() {
+    const ray = new THREE.Raycaster();
+    this.model.updateMatrixWorld(true);
+    const nm = new THREE.Matrix3();
+    this.hotspots = HOTSPOTS.map((h) => {
+      const dir = new THREE.Vector3(...h.dir).normalize();
+      ray.set(new THREE.Vector3(...h.origin), dir);
+      const hit = ray.intersectObject(this.model, true)[0];
+      const screen = { x: 0, y: 0, a: 0 };
+      if (!hit) return { id: h.id, point: new THREE.Vector3(), normal: dir.clone().negate(), screen };
+      nm.getNormalMatrix(hit.object.matrixWorld);
+      const n = hit.face.normal.clone().applyMatrix3(nm).normalize();
+      // Blend with the ray direction so the dot's "facing" matches the side it sits on.
+      n.lerp(dir.clone().negate(), 0.5).normalize();
+      return { id: h.id, point: hit.point.clone().addScaledVector(n, 0.012), normal: n, screen };
+    });
   }
 
-  /** Soft contact shadow baked once (the shoe never moves relative to the pedestal). */
+  /** Soft contact shadow, baked once with the shoe resting on the disc; scaled/faded with its height. */
   bakeContactShadow() {
-    const size = SHOE_LEN * 1.35;
-    const camHeight = 0.55;
-    const rtSize = 512;
-    const rt = new THREE.WebGLRenderTarget(rtSize, rtSize);
-    const rtBlur = new THREE.WebGLRenderTarget(rtSize, rtSize);
+    const size = SHOE_LEN * 1.45;
+    const camHeight = 0.7;
+    const rt = new THREE.WebGLRenderTarget(512, 512);
+    const rtBlur = new THREE.WebGLRenderTarget(512, 512);
     rt.texture.generateMipmaps = rtBlur.texture.generateMipmaps = false;
 
-    const group = new THREE.Group();
-    group.position.y = 0.002;
     const geo = new THREE.PlaneGeometry(size, size).rotateX(Math.PI / 2);
-    const plane = new THREE.Mesh(
+    this.shadow = new THREE.Mesh(
       geo,
-      new THREE.MeshBasicMaterial({ map: rt.texture, transparent: true, depthWrite: false, opacity: 1, toneMapped: false })
+      new THREE.MeshBasicMaterial({ map: rt.texture, transparent: true, depthWrite: false, toneMapped: false })
     );
-    plane.scale.y = -1;
-    plane.renderOrder = 1;
-    group.add(plane);
+    this.shadow.scale.y = -1;
+    this.shadow.position.y = 0.003;
+    this.shadow.renderOrder = 2;
+    this.scene.add(this.shadow);
 
     const shadowCam = new THREE.OrthographicCamera(-size / 2, size / 2, size / 2, -size / 2, 0, camHeight);
     shadowCam.rotation.x = Math.PI / 2;
-    group.add(shadowCam);
-    this.scene.add(group);
-    group.updateMatrixWorld(true);
+    shadowCam.position.y = 0.003;
+    shadowCam.updateMatrixWorld();
 
     const depthMat = new THREE.ShaderMaterial({
-      uniforms: { near: { value: 0 }, far: { value: camHeight }, darkness: { value: 1.25 } },
+      uniforms: { far: { value: camHeight }, darkness: { value: 1.15 } },
       vertexShader: /* glsl */ `
-        varying float vDepth;
-        uniform float near; uniform float far;
-        void main() {
-          vec4 mv = modelViewMatrix * vec4(position, 1.0);
-          gl_Position = projectionMatrix * mv;
-          vDepth = (-mv.z - near) / (far - near);
-        }`,
+        varying float vDepth; uniform float far;
+        void main() { vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; vDepth = -mv.z / far; }`,
       fragmentShader: /* glsl */ `
-        varying float vDepth;
-        uniform float darkness;
-        void main() {
-          float a = clamp(1.0 - vDepth, 0.0, 1.0);
-          gl_FragColor = vec4(0.0, 0.0, 0.0, a * a * darkness);
-        }`,
+        varying float vDepth; uniform float darkness;
+        void main() { float a = clamp(1.0 - vDepth, 0.0, 1.0); gl_FragColor = vec4(0.0, 0.0, 0.0, a * a * darkness); }`,
       side: THREE.DoubleSide,
     });
 
@@ -245,15 +396,16 @@ export class Configurator {
     r.setClearAlpha(0);
     const tmp = new THREE.Scene();
     tmp.overrideMaterial = depthMat;
-    const parent = this.shoe.parent;
-    tmp.add(this.shoe);
+    this.rig.position.y = this.shoeHeight / 2; // sole touching y = 0
+    tmp.add(this.rig);
+    tmp.updateMatrixWorld(true);
     r.setRenderTarget(rt);
     r.clear();
     r.render(tmp, shadowCam);
-    parent.add(this.shoe);
+    this.scene.add(this.rig);
 
     const blurPlane = new THREE.Mesh(geo);
-    blurPlane.position.copy(group.position);
+    blurPlane.position.y = 0.003;
     blurPlane.updateMatrixWorld();
     const hBlur = new THREE.ShaderMaterial(HorizontalBlurShader);
     const vBlur = new THREE.ShaderMaterial(VerticalBlurShader);
@@ -270,8 +422,8 @@ export class Configurator {
       r.setRenderTarget(rt);
       r.render(blurPlane, shadowCam);
     };
-    blur(2.2);
-    blur(0.9);
+    blur(3);
+    blur(1.4);
     r.setRenderTarget(null);
     r.setClearAlpha(prevAlpha);
     rtBlur.dispose();
@@ -280,30 +432,38 @@ export class Configurator {
     vBlur.dispose();
   }
 
-  // ---------------------------------------------------------------- sizing
-  resize(initial = false) {
+  // ================================================================ sizing
+  resize(force = false) {
     const w = Math.max(1, this.host.clientWidth);
     const h = Math.max(1, this.host.clientHeight);
-    if (!initial && w === this.width && h === this.height) return;
+    if (!force && w === this.width && h === this.height) return;
     this.width = w;
     this.height = h;
     this.renderer.setSize(w, h, false);
-    this.camera.aspect = w / h;
+    const aspect = w / h;
+    this.camera.aspect = aspect;
+
+    // Framing: landscape is height-bound (big shoe), portrait is bound by the disc width.
+    const t = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+    const narrow = aspect < 1;
+    const halfH = narrow ? 1.5 : 1.34;
+    const halfW = DISC_R * (narrow ? 1.05 : 1.12);
+    const oldFit = this.fit;
+    this.fit = Math.max(halfH / t, halfW / (t * aspect));
+    this.controls.minDistance = this.fit * 0.45;
+    this.controls.maxDistance = this.fit * 1.3;
+    // Push the composition down a little so the headline has room above the shoe.
+    // Phones: push down (headline sits above); tablets/desktop: lift up into the free space.
+    const offY = h * (w < 520 ? 0.11 : narrow ? -0.03 : -0.06);
+    this.camera.setViewOffset(w, h, 0, -offY, w, h);
     this.camera.updateProjectionMatrix();
 
-    const t = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
-    const narrow = w / h < 1;
-    const aspect = w / h;
-    const halfW = aspect < 0.8 ? 1.8 : narrow ? 2.05 : 2.75;
-    const halfH = narrow ? 1.5 : 1.72;
-    // On portrait stages aim a little higher so the composition sits lower in the frame.
-    this.controls.target.y = narrow ? 0.45 : TARGET.y;
-    const oldFit = this.fit;
-    this.fit = Math.max(halfH / t, halfW / (t * this.camera.aspect));
-    this.controls.minDistance = this.fit * 0.55;
-    this.controls.maxDistance = this.fit * 1.35;
+    if (this.reflector) {
+      const pr = this.renderer.getPixelRatio();
+      this.reflector.getRenderTarget().setSize(Math.round(w * pr * 0.5), Math.round(h * pr * 0.5));
+    }
 
-    if (initial) {
+    if (force) {
       this.setSpherical(this.viewSpherical('hero'));
     } else {
       const s = this.getSpherical();
@@ -311,18 +471,33 @@ export class Configurator {
       this.setSpherical(s);
     }
     this.controls.update();
+    this.opts.onLayout?.();
     this.render();
   }
 
-  // ---------------------------------------------------------------- render loop
+  // ================================================================ loop
   requestRender() {
-    if (this.raf || document.hidden) return;
+    if (this.raf || document.hidden || !this.onScreen) return;
     this.raf = requestAnimationFrame((t) => this.frame(t));
+  }
+
+  stopLoop() {
+    cancelAnimationFrame(this.raf);
+    this.raf = 0;
+    this.last = 0;
+  }
+
+  get motion() {
+    return !this.opts.reducedMotion();
   }
 
   frame(now) {
     this.raf = 0;
+    const dt = this.last ? Math.min(0.05, (now - this.last) / 1000) : 1 / 60;
+    this.last = now;
+    this.time += dt;
     let active = false;
+
     for (const tw of this.tweens) {
       const k = Math.min(1, (now - tw.t0) / tw.dur);
       tw.update(k);
@@ -331,13 +506,79 @@ export class Configurator {
         tw.done?.();
       } else active = true;
     }
-    this.controls.update(); // emits "change" while damping -> schedules the next frame
+
+    const motion = this.motion;
+    // Idle auto-rotate: pauses on interaction, resumes 4 s after.
+    const idle = this.idle;
+    const idleWanted =
+      motion && idle.enabled && idle.mode === 'free' && !idle.dragging && !this.camTween && now > idle.resumeAt;
+    idle.weight += ((idleWanted ? 1 : 0) - idle.weight) * Math.min(1, dt * 2.5);
+    if (idle.weight > 0.001) {
+      const s = this.getSpherical();
+      s.theta += (TAU / IDLE_PERIOD) * dt * idle.weight;
+      this.setSpherical(s);
+      active = true;
+    }
+
+    // Hover keeps the loop alive (only while visible – see requestRender).
+    if (motion && this.hoverWeight > 0) active = true;
+
+    // Parallax easing
+    const p = this.parallax;
+    const k = 1 - Math.exp(-dt * 5);
+    p.x += (p.tx - p.x) * k;
+    p.y += (p.ty - p.y) * k;
+    if (Math.abs(p.tx - p.x) + Math.abs(p.ty - p.y) > 0.0005) active = true;
+    this.opts.onParallax?.(p.x, p.y);
+
+    this.updateRig();
+    this.controls.update();
     this.render();
     if (active) this.requestRender();
+    else this.last = 0;
+  }
+
+  updateRig() {
+    if (!this.shadow) return;
+    const hover = this.motion ? Math.sin((this.time * TAU) / HOVER_PERIOD) * HOVER_AMP * this.hoverWeight : 0;
+    const lift = this.drop + this.spinLift + this.pose.lift + hover;
+    this.rig.position.y = this.restY + lift;
+    this.tilter.rotation.x = this.pose.tilt;
+    // Contact shadow grows softer & lighter as the shoe rises.
+    const h = FLOAT + lift;
+    const s = 1 + h * 0.85;
+    this.shadow.scale.set(s, -1, s);
+    this.shadow.material.opacity = clamp(1.05 - h * 1.7, 0, 1);
   }
 
   render() {
-    this.renderer.render(this.scene, this.camera);
+    const cam = this.camera;
+    // Lights follow the camera: key front-left-top, fill front-right-low, rim behind-top.
+    const c = this.focus.position.set(0, this.restY, 0);
+    const f = _v.copy(c).sub(cam.position).setY(0).normalize();
+    const r = _v2.crossVectors(f, cam.up).normalize();
+    this.keyLight.position.copy(c).addScaledVector(f, -4).addScaledVector(r, -3).setY(c.y + 5);
+    this.fillLight.position.copy(c).addScaledVector(f, -4).addScaledVector(r, 4).setY(c.y + 0.6);
+    this.rimLight.position.copy(c).addScaledVector(f, 5).addScaledVector(r, 1.2).setY(c.y + 3.2);
+
+    // Parallax: render from a slightly tilted camera without disturbing the orbit state.
+    const p = this.parallax;
+    const tilt = Math.abs(p.x) + Math.abs(p.y) > 1e-4;
+    let saved;
+    if (tilt) {
+      saved = cam.position.clone();
+      const s = this.getSpherical();
+      s.theta -= p.x * PARALLAX_MAX;
+      s.phi = clamp(s.phi - p.y * PARALLAX_MAX, 0.1, Math.PI / 2 - 0.01);
+      this.setSpherical(s);
+    }
+    this.renderer.render(this.scene, cam);
+    if (this.hotspots) this.projectHotspots();
+    this.opts.onRender?.();
+    if (tilt) {
+      cam.position.copy(saved);
+      cam.lookAt(this.controls.target);
+    }
   }
 
   addTween(tw) {
@@ -347,7 +588,61 @@ export class Configurator {
     return tw;
   }
 
-  // ---------------------------------------------------------------- camera
+  // ================================================================ projection helpers
+  toStage(world) {
+    const v = _v.copy(world).project(this.camera);
+    return { x: ((v.x + 1) / 2) * this.width, y: ((1 - v.y) / 2) * this.height };
+  }
+
+  projectHotspots() {
+    this.tilter.updateMatrixWorld(true);
+    const camPos = this.camera.position;
+    const wp = new THREE.Vector3();
+    const n = new THREE.Vector3();
+    for (const h of this.hotspots) {
+      this.tilter.localToWorld(wp.copy(h.point));
+      n.copy(h.normal).transformDirection(this.tilter.matrixWorld);
+      const facing = n.dot(_v2.copy(camPos).sub(wp).normalize());
+      const s = this.toStage(wp);
+      h.screen.x = s.x;
+      h.screen.y = s.y;
+      // Hidden during entrance/spin and while the shoe is lifted/tilted for the Sole view.
+      const shown = this.hotspotsReady && Math.abs(this.pose.tilt) < 0.05;
+      h.screen.a = shown ? THREE.MathUtils.smoothstep(facing, 0.08, 0.32) : 0;
+    }
+    this.centerScreen = this.toStage(_v2.set(0, this.rig.position.y, 0));
+    // Screen-space bounds of the shoe (labels are kept outside it where there is room).
+    const b = this.localBox;
+    const rect = { left: Infinity, right: -Infinity, top: Infinity, bottom: -Infinity };
+    for (let i = 0; i < 8; i++) {
+      wp.set(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, i & 4 ? b.max.z : b.min.z);
+      const p = this.toStage(this.tilter.localToWorld(wp));
+      rect.left = Math.min(rect.left, p.x);
+      rect.right = Math.max(rect.right, p.x);
+      rect.top = Math.min(rect.top, p.y);
+      rect.bottom = Math.max(rect.bottom, p.y);
+    }
+    this.shoeRect = rect;
+  }
+
+  /** Stage-space point of the disc centre (origin of the background wipe). */
+  discCenter() {
+    return this.toStage(_v2.set(0, 0, 0));
+  }
+
+  /** Stage-space y of the top of the shoe in the hero view (for headline placement). */
+  headlineAnchorY() {
+    if (!this.topPoint) return this.height * 0.4;
+    const cam = this.camera.clone();
+    const target = new THREE.Vector3(0, this.restY, 0);
+    cam.position.setFromSpherical(this.viewSpherical('hero')).add(target);
+    cam.lookAt(target);
+    cam.updateMatrixWorld();
+    const p = _v2.copy(this.topPoint).add(target).project(cam);
+    return ((1 - p.y) / 2) * this.height;
+  }
+
+  // ================================================================ camera
   getSpherical() {
     return new THREE.Spherical().setFromVector3(_v.copy(this.camera.position).sub(this.controls.target));
   }
@@ -363,60 +658,92 @@ export class Configurator {
   }
 
   cancelCamera() {
-    if (this.camTween) {
-      this.tweens.delete(this.camTween);
-      this.camTween = null;
-    }
+    if (this.camTween) this.tweens.delete(this.camTween);
+    this.camTween = null;
   }
 
-  /** Animate the camera to a spherical position. dTheta overrides the shortest-path azimuth delta. */
-  animateCamera(to, { duration = 600, ease = easings.inOutCubic, dTheta } = {}) {
+  /** Ease the camera (and optionally the orbit target) to a spherical position. */
+  animateCamera(to, { duration = 600, easing = ease.inOutCubic, dTheta, target } = {}) {
     this.cancelCamera();
     const from = this.getSpherical();
     const dt = dTheta ?? wrapAngle(to.theta - from.theta);
-    if (this.opts.reducedMotion() || duration <= 0) {
-      this.setSpherical(new THREE.Spherical(to.radius, to.phi, from.theta + dt));
+    const t0 = this.controls.target.clone();
+    const t1 = target ? target.clone() : t0.clone();
+    const s = new THREE.Spherical();
+    const apply = (e) => {
+      this.controls.target.lerpVectors(t0, t1, e);
+      s.set(from.radius + (to.radius - from.radius) * e, from.phi + (to.phi - from.phi) * e, from.theta + dt * e);
+      this.setSpherical(s);
+    };
+    if (!this.motion || duration <= 0) {
+      apply(1);
       this.controls.update();
       this.requestRender();
       return;
     }
-    const s = new THREE.Spherical();
-    this.camTween = this.addTween({
-      dur: duration,
+    this.camTween = this.addTween({ dur: duration, update: (k) => apply(easing(k)), done: () => (this.camTween = null) });
+  }
+
+  setPose(name) {
+    if (name === this.poseName) return;
+    this.poseName = name;
+    const from = { ...this.pose };
+    const to = POSES[name];
+    if (this.poseTween) this.tweens.delete(this.poseTween);
+    if (!this.motion) {
+      Object.assign(this.pose, to);
+      this.requestRender();
+      return;
+    }
+    this.poseTween = this.addTween({
+      dur: 750,
       update: (k) => {
-        const e = ease(k);
-        s.radius = from.radius + (to.radius - from.radius) * e;
-        s.phi = from.phi + (to.phi - from.phi) * e;
-        s.theta = from.theta + dt * e;
-        this.setSpherical(s);
+        const e = ease.inOutCubic(k);
+        this.pose.lift = from.lift + (to.lift - from.lift) * e;
+        this.pose.tilt = from.tilt + (to.tilt - from.tilt) * e;
       },
-      done: () => (this.camTween = null),
     });
   }
 
+  /** View buttons: side / front / back / sole (and hero for reset). */
   goTo(name) {
-    this.animateCamera(this.viewSpherical(name));
+    const v = VIEWS[name];
+    const pose = v.pose ?? 'rest';
+    this.interact();
+    this.idle.mode = name === 'hero' ? 'free' : 'view';
+    this.setPose(pose);
+    const target = new THREE.Vector3(0, this.restY + POSES[pose].lift, 0);
+    this.animateCamera(this.viewSpherical(name), { duration: name === 'sole' ? 800 : 600, target });
   }
 
-  /** One slow 300° turn ending at the hero view. Skippable by any interaction. */
-  playIntro() {
-    if (this.opts.reducedMotion()) return;
-    const hero = this.viewSpherical('hero');
-    const turn = (300 * Math.PI) / 180;
-    this.setSpherical(new THREE.Spherical(hero.radius * 1.08, hero.phi, hero.theta - turn));
-    this.controls.update();
-    this.animateCamera(hero, { duration: 4200, ease: easings.inOutSine, dTheta: turn });
+  reset() {
+    this.goTo('hero');
+    this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
+  }
+
+  /** Hotspot click: ease the camera to look at that detail. */
+  focusHotspot(i) {
+    const h = this.hotspots[i];
+    this.interact();
+    this.idle.mode = 'view';
+    this.setPose('rest');
+    const centre = new THREE.Vector3(0, this.restY, 0);
+    const target = centre.clone().lerp(h.point.clone().add(centre), 0.65);
+    const n = h.normal;
+    const theta = Math.atan2(n.x, n.z);
+    const phi = clamp(Math.acos(clamp(n.y, -1, 1)) - 0.12, 0.75, Math.PI / 2 - 0.06);
+    this.animateCamera(new THREE.Spherical(this.fit * 0.64, phi, theta), { duration: 700, target });
   }
 
   interact() {
     this.cancelCamera();
+    this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
     this.opts.onInteract?.();
   }
 
   onKey(e) {
     const s = this.getSpherical();
     const step = Math.PI / 9;
-    let handled = true;
     switch (e.key) {
       case 'ArrowLeft': s.theta -= step; break;
       case 'ArrowRight': s.theta += step; break;
@@ -424,36 +751,130 @@ export class Configurator {
       case 'ArrowDown': s.phi += 0.15; break;
       case '+': case '=': s.radius *= 0.88; break;
       case '-': case '_': s.radius /= 0.88; break;
-      default: handled = false;
+      default: return;
     }
-    if (!handled) return;
     e.preventDefault();
-    this.interact();
-    const c = this.controls;
-    s.phi = THREE.MathUtils.clamp(s.phi, c.minPolarAngle, c.maxPolarAngle);
-    s.radius = THREE.MathUtils.clamp(s.radius, c.minDistance, c.maxDistance);
     const from = this.getSpherical();
-    this.animateCamera(s, { duration: 260, ease: easings.outCubic, dTheta: s.theta - from.theta });
+    this.interact();
+    this.idle.mode = 'free';
+    const c = this.controls;
+    s.phi = clamp(s.phi, c.minPolarAngle, c.maxPolarAngle);
+    s.radius = clamp(s.radius, c.minDistance, c.maxDistance);
+    this.animateCamera(s, { duration: 260, easing: ease.outCubic, dTheta: s.theta - from.theta });
   }
 
-  // ---------------------------------------------------------------- look
-  setPedestalColor(hex, instant = false) {
-    const target = new THREE.Color(hex);
-    if (this.colorTween) this.tweens.delete(this.colorTween);
-    if (instant || this.opts.reducedMotion()) {
-      this.pedestalMat.color.copy(target);
-      this.requestRender();
-      return;
-    }
-    const from = this.pedestalMat.color.clone();
-    this.colorTween = this.addTween({
-      dur: 600,
-      update: (k) => this.pedestalMat.color.lerpColors(from, target, easings.inOutCubic(k)),
+  // ================================================================ wow moments
+  pulseRing({ duration = 1100, strength = 0.85, from = 0.3 } = {}) {
+    if (!this.motion) return;
+    const ring = this.ring;
+    ring.visible = true;
+    if (this.ringTween) this.tweens.delete(this.ringTween);
+    this.ringTween = this.addTween({
+      dur: duration,
+      update: (k) => {
+        const e = ease.outCubic(k);
+        ring.scale.setScalar(DISC_R * (from + (1 - from) * e) - 0.01);
+        ring.material.opacity = strength * Math.pow(1 - k, 1.6);
+      },
+      done: () => (ring.visible = false),
     });
   }
 
+  /** Shoe drops in from above and settles on its hover position (damped spring, no bounce). */
+  playEntrance({ onLand, onDone } = {}) {
+    const finish = () => {
+      this.hotspotsReady = true;
+      this.idle.enabled = true;
+      this.idle.resumeAt = performance.now() + 1500;
+      onDone?.();
+      this.requestRender();
+    };
+    if (!this.motion) {
+      this.drop = 0;
+      this.hoverWeight = 1;
+      onLand?.();
+      finish();
+      return;
+    }
+    const H = 3.4;
+    const dur = 1300;
+    let landed = false;
+    this.drop = H;
+    this.addTween({
+      dur,
+      update: (k) => {
+        const x = spring((k * dur) / 1000);
+        this.drop = H * (1 - x);
+        if (!landed && x > 0.96) {
+          landed = true;
+          this.pulseRing();
+          onLand?.();
+        }
+      },
+      done: () => {
+        this.drop = 0;
+        this.addTween({ dur: 1600, update: (k) => (this.hoverWeight = ease.inOutSine(k)) });
+        finish();
+      },
+    });
+  }
+
+  /** Variant switch: lift, one 360° spin, swap colourway at the half turn, settle. ~900 ms. */
+  spinToVariant(index, onMid) {
+    if (!this.motion) {
+      this.applyVariant(index);
+      onMid?.();
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let swapped = false;
+      const wasReady = this.hotspotsReady;
+      this.hotspotsReady = false;
+      this.addTween({
+        dur: 900,
+        update: (k) => {
+          const e = ease.inOutCubic(k);
+          this.spinner.rotation.y = e * TAU;
+          this.spinLift = Math.sin(Math.PI * ease.inOutSine(k)) * 0.24;
+          if (!swapped && e >= 0.5) {
+            swapped = true;
+            this.applyVariant(index);
+            onMid?.();
+          }
+        },
+        done: () => {
+          this.spinner.rotation.y = 0;
+          this.spinLift = 0;
+          this.hotspotsReady = wasReady;
+          this.pulseRing({ duration: 800, strength: 0.45, from: 0.55 });
+          resolve();
+        },
+      });
+    });
+  }
+
+  setDiscColor(hex, duration = 900) {
+    const target = new THREE.Color(hex);
+    if (this.colorTween) this.tweens.delete(this.colorTween);
+    if (!this.motion || duration <= 0) {
+      this.discMat.color.copy(target);
+      this.requestRender();
+      return;
+    }
+    const from = this.discMat.color.clone();
+    this.colorTween = this.addTween({
+      dur: duration,
+      update: (k) => this.discMat.color.lerpColors(from, target, ease.inOutCubic(k)),
+    });
+  }
+
+  setRimOpacity(o) {
+    this.rimMat.opacity = o;
+    this.requestRender();
+  }
+
   /**
-   * Render the current view at 2x onto a canvas painted with `paintBackground`.
+   * Render the current view at 2× onto a canvas painted with `paintBackground`.
    * Reads the WebGL canvas synchronously right after rendering, so preserveDrawingBuffer stays off.
    */
   capture(paintBackground, scale = 2) {
@@ -463,6 +884,7 @@ export class Configurator {
     const pr = Math.min(scale, maxSide / Math.max(this.width, this.height));
     r.setPixelRatio(pr);
     r.setSize(this.width, this.height, false);
+    this.updateRig();
     this.render();
     const src = r.domElement;
     const out = document.createElement('canvas');
@@ -476,6 +898,75 @@ export class Configurator {
     this.render();
     return new Promise((res) => out.toBlob(res, 'image/png'));
   }
+}
+
+// ================================================================ helpers
+
+/** Reflector shader with opacity and a radial fade mask. */
+const FadedReflectorShader = {
+  name: 'FadedReflectorShader',
+  uniforms: {
+    color: { value: null },
+    tDiffuse: { value: null },
+    textureMatrix: { value: null },
+    opacity: { value: 0.15 },
+    radius: { value: 4 },
+  },
+  vertexShader: /* glsl */ `
+    uniform mat4 textureMatrix;
+    varying vec4 vUv;
+    varying vec2 vPos;
+    #include <common>
+    #include <logdepthbuf_pars_vertex>
+    void main() {
+      vUv = textureMatrix * vec4(position, 1.0);
+      vPos = position.xy;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      #include <logdepthbuf_vertex>
+    }`,
+  fragmentShader: /* glsl */ `
+    uniform sampler2D tDiffuse;
+    uniform float opacity;
+    uniform float radius;
+    varying vec4 vUv;
+    varying vec2 vPos;
+    #include <logdepthbuf_pars_fragment>
+    void main() {
+      #include <logdepthbuf_fragment>
+      vec4 base = texture2DProj(tDiffuse, vUv);
+      float d = length(vPos) / radius;
+      float mask = 1.0 - smoothstep(0.25, 0.95, d);
+      gl_FragColor = vec4(base.rgb, base.a * opacity * mask);
+      #include <tonemapping_fragment>
+      #include <colorspace_fragment>
+    }`,
+};
+
+/** White radial gradient whose alpha is the falloff (used with a black material colour). */
+function radialTexture(stops) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+  for (const [o, a] of stops) g.addColorStop(o, `rgba(255,255,255,${a})`);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 256);
+  return new THREE.CanvasTexture(c);
+}
+
+function highestPoint(root) {
+  let best = null;
+  const v = new THREE.Vector3();
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const pos = o.geometry.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld);
+      if (!best || v.y > best.y) best = v.clone();
+    }
+  });
+  return best;
 }
 
 /**

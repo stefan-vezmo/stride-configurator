@@ -4,9 +4,9 @@
  * stops: [centre, middle, edge] of the radial gradient.
  */
 const THEMES = {
-  midnight: { tone: 'dark', stops: ['#2A7AA0', '#144661', '#08192A'], pedestal: '#123B55' },
-  beach: { tone: 'light', stops: ['#FCF6F0', '#F2E3D6', '#E2CBBA'], pedestal: '#EEDCCD' },
-  street: { tone: 'light', stops: ['#F7F7F8', '#EEEEF0', '#E1E1E4'], pedestal: '#E8E8EB' },
+  midnight: { tone: 'dark', stops: ['#2A7AA0', '#144661', '#08192A'], disc: '#0C3550', rim: 0.5 },
+  beach: { tone: 'light', stops: ['#FCF6F0', '#F2E3D6', '#E2CBBA'], disc: '#CDB6A3', rim: 0.85 },
+  street: { tone: 'light', stops: ['#F7F7F8', '#EEEEF0', '#E1E1E4'], disc: '#C2C2C9', rim: 0.85 },
 };
 
 export function themeFor(name, color) {
@@ -46,13 +46,15 @@ function deriveTheme(hex) {
     return {
       tone: 'dark',
       stops: [hsl(h, s * 0.7, 0.4), hsl(h, s * 0.7, 0.24), hsl(h, s * 0.6, 0.1)],
-      pedestal: hsl(h, s * 0.6, 0.3),
+      disc: hsl(h, s * 0.6, 0.18),
+      rim: 0.5,
     };
   }
   return {
     tone: 'light',
     stops: [hsl(h, s * 0.4, 0.97), hsl(h, s * 0.35, 0.91), hsl(h, s * 0.3, 0.83)],
-    pedestal: hsl(h, s * 0.3, 0.88),
+    disc: hsl(h, s * 0.3, 0.8),
+    rim: 0.85,
   };
 }
 

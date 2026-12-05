@@ -11,10 +11,16 @@ import { themeFor, gradientCSS, paintGradient } from './themes.js';
 const $ = (s) => document.querySelector(s);
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 const coarse = window.matchMedia('(pointer: coarse)').matches;
+const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 const isPhone = coarse && Math.min(screen.width, screen.height) < 820;
+const motion = () => !reducedMotion.matches;
 
 const root = $('.configurator');
-const bgLayers = [...document.querySelectorAll('.bg-layer')];
+const stage = $('.stage');
+const bgBase = $('.bg-base');
+const bgWipe = $('.bg-wipe');
+const headlineWrap = $('.headline-wrap');
+const headline = $('#headline');
 const loader = $('.loader');
 const loaderRing = $('.loader-ring-value');
 const loaderPct = $('.loader-pct');
@@ -22,10 +28,133 @@ const chip = $('#variant-chip');
 const hint = $('.hint');
 const swatchGroup = $('.swatches');
 const saveBtn = $('#save-image');
+const bagBtn = $('#add-to-bag');
 const resetBtn = $('#reset-view');
+const toastEl = $('.toast');
+const leaders = [...document.querySelectorAll('.leaders line')];
+const hotspotEls = [...document.querySelectorAll('.hotspot')].map((el) => ({
+  el,
+  dot: el.querySelector('.hs-dot'),
+  label: el.querySelector('.hs-label'),
+  visible: true,
+  w: 0,
+  h: 0,
+}));
 
 if (coarse) hint.textContent = 'Drag to rotate · Pinch to zoom';
 
+// ------------------------------------------------------------ headline: split letters for the staggered rise
+let marker;
+{
+  let i = 0;
+  const lines = headline.querySelectorAll('.hl-line');
+  lines.forEach((line, li) => {
+    const text = line.textContent.trim();
+    line.textContent = '';
+    for (const ch of text) {
+      const s = document.createElement('span');
+      s.className = 'ch';
+      s.textContent = ch;
+      s.style.setProperty('--i', String(i++));
+      line.appendChild(s);
+    }
+    if (li === lines.length - 1) {
+      marker = document.createElement('i');
+      marker.className = 'baseline-marker';
+      line.appendChild(marker);
+    }
+  });
+  headline.classList.add('is-split');
+}
+
+/** Place the headline so the shoe overlaps only the lower third of the (last line's) letters. */
+function layoutHeadline() {
+  if (!cfg || !cfg.topPoint) return;
+  const anchor = cfg.headlineAnchorY();
+  const fs = parseFloat(getComputedStyle(headline).fontSize);
+  const capHeight = 0.727 * fs; // Inter Tight cap height
+  const desiredBaseline = anchor + capHeight * 0.36;
+  const baselineInWrap = marker.getBoundingClientRect().top - headlineWrap.getBoundingClientRect().top;
+  const top = Math.max(stage.clientWidth < 720 ? 52 : 36, desiredBaseline - baselineInWrap);
+  headlineWrap.style.top = `${Math.round(top)}px`;
+}
+
+// ------------------------------------------------------------ hotspots (DOM overlay driven by the 3D projection)
+function updateHotspots() {
+  const hs = cfg?.hotspots;
+  if (!hs) return;
+  const W = stage.clientWidth;
+  const H = stage.clientHeight;
+  const narrow = W < 720;
+  const c = cfg.centerScreen;
+  const rightLimit = W - (narrow ? 10 : 84); // keep clear of the view buttons on desktop
+  hs.forEach((h, i) => {
+    const e = hotspotEls[i];
+    const { x, y, a } = h.screen;
+    const vis = a > 0.02;
+    if (vis !== e.visible) {
+      e.visible = vis;
+      e.el.classList.toggle('is-hidden', !vis);
+      e.dot.tabIndex = vis ? 0 : -1;
+    }
+    e.el.style.opacity = a.toFixed(3);
+    leaders[i].style.opacity = (a * 0.85).toFixed(3);
+    if (!vis) return;
+    if (!e.w) {
+      e.w = e.label.offsetWidth;
+      e.h = e.label.offsetHeight;
+    }
+    let dx = x - c.x;
+    let dy = y - c.y;
+    const len = Math.hypot(dx, dy) || 1;
+    dx /= len;
+    dy /= len;
+    const side = dx >= 0 ? 1 : -1;
+    const dist = narrow ? 34 : 64;
+    const ax = x + side * dist + dx * 10;
+    const ay = y + dy * dist * 0.7 - (narrow ? 14 : 22);
+    let lx = side > 0 ? ax : ax - e.w;
+    // Desktop/tablet: push the label clear of the shoe's silhouette (callout style).
+    const r = cfg.shoeRect;
+    if (!narrow && r) {
+      lx = side > 0 ? Math.max(lx, r.right - 30) : Math.min(lx, r.left + 30 - e.w);
+    }
+    lx = Math.min(Math.max(10, lx), rightLimit - e.w);
+    // Desktop: keep labels above the floating cards.
+    const bottomLimit = narrow ? H - 10 : H - 236;
+    const ly = Math.min(Math.max(10, ay - e.h / 2), bottomLimit - e.h);
+    e.dot.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+    e.label.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
+    const line = leaders[i];
+    const ex = side > 0 ? lx : lx + e.w;
+    line.setAttribute('x1', x.toFixed(1));
+    line.setAttribute('y1', y.toFixed(1));
+    line.setAttribute('x2', ex.toFixed(1));
+    line.setAttribute('y2', (ly + e.h / 2).toFixed(1));
+  });
+}
+
+hotspotEls.forEach((e, i) => {
+  const go = () => {
+    firstInteraction();
+    cfg.focusHotspot(i);
+  };
+  e.dot.addEventListener('click', go);
+  e.label.addEventListener('click', go);
+});
+
+// ------------------------------------------------------------ parallax on the headline (opposite direction)
+let lastPx = '';
+function onParallax(x, y) {
+  if (!finePointer) return;
+  const v = `${(-x * 14).toFixed(1)}px ${(-y * 8).toFixed(1)}px`;
+  if (v !== lastPx) {
+    headlineWrap.style.translate = v;
+    lastPx = v;
+  }
+}
+
+// ------------------------------------------------------------ configurator
 let interacted = false;
 function firstInteraction() {
   if (interacted) return;
@@ -33,59 +162,113 @@ function firstInteraction() {
   hint.classList.add('is-hidden');
 }
 
-const cfg = new Configurator($('.canvas-host'), {
-  isMobile: isPhone,
+let cfg = null;
+cfg = new Configurator($('.canvas-host'), {
+  isPhone,
+  finePointer,
   reducedMotion: () => reducedMotion.matches,
   onInteract: firstInteraction,
+  onRender: updateHotspots,
+  onLayout: () => {
+    layoutHeadline();
+    hotspotEls.forEach((e) => (e.w = 0));
+  },
+  onParallax,
 });
 
+if (import.meta.env.DEV) window.__cfg = cfg; // debugging aid (dev server only)
+
 // ------------------------------------------------------------ theme / variants
-let activeLayer = 0;
 let theme = null;
 let current = -1;
-
-function applyTheme(next, instant) {
-  theme = next;
-  root.dataset.tone = next.tone;
-  const css = gradientCSS(next);
-  if (instant) {
-    bgLayers[activeLayer].style.backgroundImage = css;
-  } else {
-    const incoming = bgLayers[1 - activeLayer];
-    incoming.style.backgroundImage = css;
-    incoming.classList.add('is-active');
-    bgLayers[activeLayer].classList.remove('is-active');
-    activeLayer = 1 - activeLayer;
-  }
-  cfg.setPedestalColor(next.pedestal, instant);
-}
-
+let busy = false;
+let pending = null;
 const titleCase = (s) => s.replace(/(^|[\s_-])(\w)/g, (_, a, b) => a + b.toUpperCase());
 
-async function selectVariant(i, { instant = false, focus = false } = {}) {
-  if (i === current) return;
-  current = i;
-  const v = cfg.variants[i];
+/** Background wipes radially outward from the pedestal. */
+function wipeTo(next) {
+  const css = gradientCSS(next);
+  if (!motion()) {
+    bgBase.style.backgroundImage = css;
+    return Promise.resolve();
+  }
+  const o = cfg.discCenter();
+  const W = stage.clientWidth;
+  const H = stage.clientHeight;
+  const R = Math.hypot(Math.max(o.x, W - o.x), Math.max(o.y, H - o.y)) + 24;
+  bgWipe.style.transition = 'none';
+  bgWipe.style.backgroundImage = css;
+  bgWipe.style.clipPath = `circle(0px at ${o.x}px ${o.y}px)`;
+  void bgWipe.offsetWidth;
+  bgWipe.style.transition = 'clip-path 900ms cubic-bezier(0.6, 0, 0.25, 1)';
+  bgWipe.style.clipPath = `circle(${R}px at ${o.x}px ${o.y}px)`;
+  return new Promise((res) =>
+    setTimeout(() => {
+      bgBase.style.backgroundImage = css;
+      bgWipe.style.transition = 'none';
+      bgWipe.style.clipPath = 'circle(0px at 50% 50%)';
+      res();
+    }, 920)
+  );
+}
+
+function markSwatch(i, { focus = false, pop = false } = {}) {
   const buttons = swatchGroup.querySelectorAll('.swatch');
   buttons.forEach((b, j) => {
-    const on = j === i;
-    b.setAttribute('aria-checked', String(on));
-    b.tabIndex = on ? 0 : -1;
+    b.setAttribute('aria-checked', String(j === i));
+    b.tabIndex = j === i ? 0 : -1;
   });
   const btn = buttons[i];
   if (focus) btn.focus();
-  if (!instant && !reducedMotion.matches) {
+  if (pop && motion()) {
     btn.classList.remove('pop');
     void btn.offsetWidth;
     btn.classList.add('pop');
   }
-  chip.textContent = v.label;
-  applyTheme(themeFor(v.name, v.color), instant);
-  await cfg.applyVariant(i);
+}
+
+async function selectVariant(i, { instant = false, focus = false } = {}) {
+  markSwatch(i, { focus, pop: !instant });
+  if (busy) {
+    pending = i;
+    return;
+  }
+  if (i === current) return;
+  current = i;
+  const v = cfg.variants[i];
+  const next = themeFor(v.name, v.color);
+  theme = next;
+
+  if (instant) {
+    bgBase.style.backgroundImage = gradientCSS(next);
+    root.dataset.tone = next.tone;
+    chip.textContent = v.label;
+    cfg.setDiscColor(next.disc, 0);
+    cfg.setRimOpacity(next.rim);
+    cfg.applyVariant(i);
+    return;
+  }
+
+  busy = true;
+  cfg.setDiscColor(next.disc, 900);
+  const wipe = wipeTo(next);
+  const spin = cfg.spinToVariant(i, () => {
+    root.dataset.tone = next.tone;
+    chip.textContent = v.label;
+    cfg.setRimOpacity(next.rim);
+  });
+  await Promise.all([wipe, spin]);
+  busy = false;
+  if (pending !== null) {
+    const n = pending;
+    pending = null;
+    if (n !== current) selectVariant(n);
+  }
 }
 
 function buildSwatches() {
   swatchGroup.innerHTML = '';
+  $('#variant-count').textContent = String(cfg.variants.length);
   cfg.variants.forEach((v, i) => {
     v.label = titleCase(v.name);
     const b = document.createElement('button');
@@ -96,17 +279,18 @@ function buildSwatches() {
     b.setAttribute('aria-label', v.label);
     b.tabIndex = -1;
     b.style.setProperty('--swatch', v.color);
-    b.innerHTML = `<span class="swatch-fill" aria-hidden="true"></span><span class="tip" aria-hidden="true">${v.label}</span>`;
+    b.innerHTML = `<span class="swatch-fill" aria-hidden="true"></span><span class="swatch-name" aria-hidden="true">${v.label}</span>`;
     b.addEventListener('click', () => selectVariant(i));
     b.addEventListener('animationend', () => b.classList.remove('pop'));
     swatchGroup.appendChild(b);
   });
   swatchGroup.addEventListener('keydown', (e) => {
     const n = cfg.variants.length;
+    const sel = Number([...swatchGroup.children].findIndex((b) => b.getAttribute('aria-checked') === 'true'));
     const map = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };
     if (e.key in map) {
       e.preventDefault();
-      selectVariant((current + map[e.key] + n) % n, { focus: true });
+      selectVariant((sel + map[e.key] + n) % n, { focus: true });
     } else if (e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
       selectVariant(e.key === 'Home' ? 0 : n - 1, { focus: true });
@@ -121,8 +305,16 @@ document.querySelectorAll('[data-view]').forEach((b) =>
     cfg.goTo(b.dataset.view);
   })
 );
+resetBtn.addEventListener('click', () => cfg.reset());
 
-resetBtn.addEventListener('click', () => cfg.goTo('hero'));
+let toastTimer = 0;
+function toast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('is-visible');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('is-visible'), 2600);
+}
+bagBtn.addEventListener('click', () => toast('Demo – no real shop'));
 
 saveBtn.addEventListener('click', async () => {
   if (!theme) return;
@@ -149,14 +341,16 @@ function setProgress(p) {
     return;
   }
   const pct = Math.round(p * 100);
+  loader.classList.toggle('has-progress', pct > 0);
   loaderRing.style.strokeDashoffset = String(100 - pct);
   loaderPct.textContent = `${pct}%`;
   loader.setAttribute('aria-valuenow', String(pct));
 }
 
 (async () => {
+  const url = `${import.meta.env.BASE_URL}models/${isPhone ? 'shoe-mobile' : 'shoe-desktop'}.glb`;
   try {
-    await cfg.load(`${import.meta.env.BASE_URL}models/MaterialsVariantsShoe.glb`, setProgress);
+    await cfg.load(url, setProgress);
   } catch (err) {
     console.error(err);
     loader.classList.add('is-error');
@@ -167,9 +361,19 @@ function setProgress(p) {
   setProgress(1);
   buildSwatches();
   if (cfg.variants.length) await selectVariant(0, { instant: true });
-  saveBtn.disabled = false;
-  resetBtn.disabled = false;
+  await document.fonts.ready;
+  layoutHeadline();
+  [saveBtn, bagBtn, resetBtn].forEach((b) => (b.disabled = false));
   root.classList.add('is-ready');
   loader.setAttribute('aria-hidden', 'true');
-  if (!interacted) cfg.playIntro();
+
+  const reveal = () => root.classList.add('is-revealed');
+  setTimeout(
+    () =>
+      cfg.playEntrance({
+        onLand: () => setTimeout(reveal, 80),
+        onDone: () => root.classList.add('is-settled'),
+      }),
+    motion() ? 260 : 0
+  );
 })();
