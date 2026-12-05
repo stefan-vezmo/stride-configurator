@@ -3,9 +3,11 @@ import '@fontsource/inter/500.css';
 import '@fontsource/inter/600.css';
 import '@fontsource/inter-tight/700.css';
 import '@fontsource/inter-tight/800.css';
+import '@fontsource/jetbrains-mono/300.css';
 import './style.css';
 
 import { Configurator } from './configurator.js';
+import { initStory } from './story.js';
 import { themeFor, gradientCSS, paintGradient } from './themes.js';
 
 const $ = (s) => document.querySelector(s);
@@ -14,6 +16,7 @@ const coarse = window.matchMedia('(pointer: coarse)').matches;
 const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)').matches;
 const isPhone = coarse && Math.min(screen.width, screen.height) < 820;
 const motion = () => !reducedMotion.matches;
+document.documentElement.dataset.device = isPhone ? 'phone' : 'desktop';
 
 const root = $('.configurator');
 const stage = $('.stage');
@@ -30,6 +33,27 @@ const swatchGroup = $('.swatches');
 const saveBtn = $('#save-image');
 const bagBtn = $('#add-to-bag');
 const resetBtn = $('#reset-view');
+const bagBtn2 = $('#add-to-bag-2');
+const saveBtn2 = $('#save-image-2');
+const header = $('.site-header');
+const pairGrid = $('.pair-grid');
+const isNarrow = () => stage.clientWidth / stage.clientHeight < 1 || window.innerWidth <= 720;
+
+// Phones: the story panels live below the pinned stage (in the story track), not on top of the shoe.
+const panels = $('.story-panels');
+const phoneMQ = window.matchMedia('(max-width: 720px)');
+function placePanels() {
+  const host = phoneMQ.matches ? $('.story-track') : stage;
+  if (panels.parentElement !== host) {
+    if (host === stage) stage.insertBefore(panels, $('.loader'));
+    else host.appendChild(panels);
+  }
+}
+placePanels();
+phoneMQ.addEventListener('change', () => {
+  placePanels();
+  window.dispatchEvent(new Event('resize'));
+});
 const toastEl = $('.toast');
 const leaders = [...document.querySelectorAll('.leaders line')];
 const hotspotEls = [...document.querySelectorAll('.hotspot')].map((el) => ({
@@ -41,7 +65,7 @@ const hotspotEls = [...document.querySelectorAll('.hotspot')].map((el) => ({
   h: 0,
 }));
 
-if (coarse) hint.textContent = 'Drag to rotate · Pinch to zoom';
+hint.textContent = coarse ? 'Drag to rotate · Pinch to zoom' : 'Drag to rotate · Scroll to explore';
 
 // ------------------------------------------------------------ headline: split letters for the staggered rise
 let marker;
@@ -70,10 +94,13 @@ let marker;
 /** Place the headline so the shoe overlaps only the lower third of the (last line's) letters. */
 function layoutHeadline() {
   if (!cfg || !cfg.topPoint) return;
-  const anchor = cfg.headlineAnchorY();
+  // Measure the shoe edge only under the last line's letters (e.g. "01" on phones).
+  const sr = stage.getBoundingClientRect();
+  const lr = marker.parentElement.getBoundingClientRect();
+  const anchor = cfg.headlineAnchorY(lr.left - sr.left, lr.right - sr.left);
   const fs = parseFloat(getComputedStyle(headline).fontSize);
   const capHeight = 0.727 * fs; // Inter Tight cap height
-  const desiredBaseline = anchor + capHeight * 0.36;
+  const desiredBaseline = anchor + capHeight * 0.3; // shoe body covers the lower ~30% of the letters
   const baselineInWrap = marker.getBoundingClientRect().top - headlineWrap.getBoundingClientRect().top;
   const top = Math.max(stage.clientWidth < 720 ? 52 : 36, desiredBaseline - baselineInWrap);
   headlineWrap.style.top = `${Math.round(top)}px`;
@@ -166,6 +193,7 @@ let cfg = null;
 cfg = new Configurator($('.canvas-host'), {
   isPhone,
   finePointer,
+  coarse,
   reducedMotion: () => reducedMotion.matches,
   onInteract: firstInteraction,
   onRender: updateHotspots,
@@ -180,6 +208,8 @@ if (import.meta.env.DEV) window.__cfg = cfg; // debugging aid (dev server only)
 
 // ------------------------------------------------------------ theme / variants
 let theme = null;
+let story = null;
+const closingVariant = $('#closing-variant');
 let current = -1;
 let busy = false;
 let pending = null;
@@ -246,10 +276,14 @@ async function selectVariant(i, { instant = false, focus = false } = {}) {
     cfg.setDiscColor(next.disc, 0);
     cfg.setRimOpacity(next.rim);
     cfg.applyVariant(i);
+    story?.setTheme(next);
+    closingVariant.textContent = v.label;
     return;
   }
 
   busy = true;
+  story?.setTheme(next);
+  closingVariant.textContent = v.label;
   cfg.setDiscColor(next.disc, 900);
   const wipe = wipeTo(next);
   const spin = cfg.spinToVariant(i, () => {
@@ -315,10 +349,11 @@ function toast(msg) {
   toastTimer = setTimeout(() => toastEl.classList.remove('is-visible'), 2600);
 }
 bagBtn.addEventListener('click', () => toast('Demo – no real shop'));
+bagBtn2.addEventListener('click', () => toast('Demo – no real shop'));
 
-saveBtn.addEventListener('click', async () => {
+async function saveImage(btn) {
   if (!theme) return;
-  saveBtn.disabled = true;
+  btn.disabled = true;
   try {
     const blob = await cfg.capture((ctx, w, h) => paintGradient(ctx, w, h, theme));
     const variant = cfg.variants[current].name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
@@ -330,9 +365,56 @@ saveBtn.addEventListener('click', async () => {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 4000);
   } finally {
-    saveBtn.disabled = false;
+    btn.disabled = false;
   }
-});
+}
+saveBtn.addEventListener('click', () => saveImage(saveBtn));
+saveBtn2.addEventListener('click', () => saveImage(saveBtn2));
+
+// ------------------------------------------------------------ header: glass pill once the page scrolls
+const onScroll = () => header.classList.toggle('is-scrolled', window.scrollY > 8);
+window.addEventListener('scroll', onScroll, { passive: true });
+onScroll();
+
+// ------------------------------------------------------------ colorways section
+function scrollToTop() {
+  return new Promise((resolve) => {
+    if (window.scrollY < 2) return resolve();
+    window.scrollTo({ top: 0, behavior: motion() ? 'smooth' : 'auto' });
+    const t0 = performance.now();
+    const check = () => {
+      if (window.scrollY < 2 || performance.now() - t0 > 2500) resolve();
+      else requestAnimationFrame(check);
+    };
+    requestAnimationFrame(check);
+  });
+}
+
+function buildPairs(thumbs) {
+  pairGrid.innerHTML = '';
+  cfg.variants.forEach((v, i) => {
+    const th = themeFor(v.name, v.color);
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pair-card';
+    b.dataset.tone = th.tone;
+    b.style.backgroundImage = gradientCSS(th);
+    b.setAttribute('aria-label', `${v.label}, €149. Show this colorway on the stage`);
+    b.innerHTML = `
+      <img class="pair-img" src="${thumbs[i]}" alt="" width="640" height="420" />
+      <span class="pair-meta" aria-hidden="true">
+        <span class="pair-name">${v.label}</span>
+        <span class="pair-price">€149</span>
+      </span>
+      <span class="pair-cta" aria-hidden="true">Put it on stage <span>→</span></span>`;
+    b.addEventListener('click', async () => {
+      await scrollToTop();
+      firstInteraction();
+      selectVariant(i);
+    });
+    pairGrid.appendChild(b);
+  });
+}
 
 // ------------------------------------------------------------ boot
 function setProgress(p) {
@@ -360,10 +442,14 @@ function setProgress(p) {
   }
   setProgress(1);
   buildSwatches();
+  $('#variant-count-hero').textContent = String(cfg.variants.length);
+  buildPairs(await cfg.renderThumbnails());
   if (cfg.variants.length) await selectVariant(0, { instant: true });
   await document.fonts.ready;
   layoutHeadline();
-  [saveBtn, bagBtn, resetBtn].forEach((b) => (b.disabled = false));
+  [saveBtn, bagBtn, resetBtn, saveBtn2, bagBtn2].forEach((b) => (b.disabled = false));
+  story = initStory({ cfg, root, stage, motion, narrow: isNarrow });
+  story.setTheme(theme);
   root.classList.add('is-ready');
   loader.setAttribute('aria-hidden', 'true');
 
@@ -372,7 +458,10 @@ function setProgress(p) {
     () =>
       cfg.playEntrance({
         onLand: () => setTimeout(reveal, 80),
-        onDone: () => root.classList.add('is-settled'),
+        onDone: () => {
+          root.classList.add('is-settled');
+          story.refresh();
+        },
       }),
     motion() ? 260 : 0
   );

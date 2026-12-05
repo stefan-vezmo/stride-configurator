@@ -4,9 +4,9 @@
  * stops: [centre, middle, edge] of the radial gradient.
  */
 const THEMES = {
-  midnight: { tone: 'dark', stops: ['#2A7AA0', '#144661', '#08192A'], disc: '#0C3550', rim: 0.5 },
-  beach: { tone: 'light', stops: ['#FCF6F0', '#F2E3D6', '#E2CBBA'], disc: '#CDB6A3', rim: 0.85 },
-  street: { tone: 'light', stops: ['#F7F7F8', '#EEEEF0', '#E1E1E4'], disc: '#C2C2C9', rim: 0.85 },
+  midnight: { tone: 'dark', stops: ['#2A7AA0', '#144661', '#08192A'], disc: '#0A2B44', rim: 0.45 },
+  beach: { tone: 'light', stops: ['#FCF6F0', '#F2E3D6', '#E2CBBA'], disc: '#8A6F5E', rim: 0.5 },
+  street: { tone: 'light', stops: ['#F7F7F8', '#EEEEF0', '#E1E1E4'], disc: '#5E5F66', rim: 0.5 },
 };
 
 export function themeFor(name, color) {
@@ -46,15 +46,15 @@ function deriveTheme(hex) {
     return {
       tone: 'dark',
       stops: [hsl(h, s * 0.7, 0.4), hsl(h, s * 0.7, 0.24), hsl(h, s * 0.6, 0.1)],
-      disc: hsl(h, s * 0.6, 0.18),
+      disc: hsl(h, s * 0.6, 0.14),
       rim: 0.5,
     };
   }
   return {
     tone: 'light',
     stops: [hsl(h, s * 0.4, 0.97), hsl(h, s * 0.35, 0.91), hsl(h, s * 0.3, 0.83)],
-    disc: hsl(h, s * 0.3, 0.8),
-    rim: 0.85,
+    disc: hsl(h, s * 0.3, 0.4),
+    rim: 0.5,
   };
 }
 
@@ -75,4 +75,27 @@ function hsl(h, s, l) {
   const a = s * Math.min(l, 1 - l);
   const f = (n) => Math.round((l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))) * 255);
   return `#${[f(0), f(8), f(4)].map((x) => x.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** Mix two hex colours (t = 0 → a, 1 → b). */
+export function mix(a, b, t) {
+  const pa = parseInt(a.slice(1), 16);
+  const pb = parseInt(b.slice(1), 16);
+  const ch = (p, sh) => (p >> sh) & 255;
+  const c = (sh) => Math.round(ch(pa, sh) + (ch(pb, sh) - ch(pa, sh)) * t).toString(16).padStart(2, '0');
+  return `#${c(16)}${c(8)}${c(0)}`;
+}
+
+/**
+ * Story background tints per step (same colour family as the colourway):
+ * 1 knit = brighter, 2 heel = deeper, 3 sole = warm/neutral middle.
+ */
+export function storyTints({ stops, tone }) {
+  const towards = tone === 'dark' ? '#000000' : '#ffffff';
+  const away = tone === 'dark' ? '#ffffff' : '#000000';
+  return [
+    [mix(stops[0], away, 0.08), stops[1], stops[2]],
+    [stops[1], mix(stops[2], towards, 0.25), mix(stops[2], towards, 0.45)],
+    [mix(stops[0], towards, 0.1), mix(stops[1], away, 0.05), mix(stops[2], towards, 0.2)],
+  ];
 }

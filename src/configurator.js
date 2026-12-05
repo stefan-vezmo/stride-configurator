@@ -9,8 +9,8 @@ import { VerticalBlurShader } from 'three/addons/shaders/VerticalBlurShader.js';
 
 // ---- World constants. The shoe is normalised to SHOE_LEN (≈ 30 cm real) → 1 cm ≈ 0.077 units.
 const SHOE_LEN = 2.3;
-const DISC_R = SHOE_LEN * 0.8; // diameter = 1.6 × shoe length
-const DISC_H = 0.09;
+const DISC_R = SHOE_LEN * 0.65; // diameter = 1.3 × shoe length
+const DISC_H = 0.065;
 const FLOAT = 0.155; // ≈ 2 cm above the disc
 const HOVER_AMP = 0.023; // ±3 mm → 6 mm travel
 const HOVER_PERIOD = 4;
@@ -66,7 +66,7 @@ const _v2 = new THREE.Vector3();
 export class Configurator {
   /**
    * @param {HTMLElement} host absolutely-positioned element filling the stage
-   * @param {{ isPhone: boolean, finePointer: boolean, reducedMotion: () => boolean,
+   * @param {{ isPhone: boolean, finePointer: boolean, coarse: boolean, reducedMotion: () => boolean,
    *           onInteract?: () => void, onRender?: () => void, onLayout?: () => void,
    *           onParallax?: (x: number, y: number) => void }} opts
    */
@@ -91,6 +91,9 @@ export class Configurator {
     this.idle = { enabled: false, mode: 'free', resumeAt: 0, weight: 0, dragging: false };
     this.parallax = { x: 0, y: 0, tx: 0, ty: 0 };
     this.hotspotsReady = false;
+    this.story = null; // { t, start, stops } while the scroll story is active
+    this.viewShift = { x: 0, y: 0 };
+    this.baseOffY = 0;
 
     // ---------------------------------------------------------------- renderer
     const renderer = (this.renderer = new THREE.WebGLRenderer({
@@ -135,13 +138,20 @@ export class Configurator {
     this.rimLight = mk(0xb9d6ff, 3.2);
 
     // ---------------------------------------------------------------- pedestal disc
-    const fr = 0.03;
-    const pts = [new THREE.Vector2(0.001, -DISC_H), new THREE.Vector2(DISC_R * 0.975, -DISC_H)];
-    for (let i = 0; i <= 8; i++) {
-      const a = (i / 8) * (Math.PI / 2);
+    // Slim disc: small bottom chamfer, soft rounded top bevel.
+    this.pedestal = new THREE.Group();
+    scene.add(this.pedestal);
+    const fr = 0.032;
+    const pts = [
+      new THREE.Vector2(0.001, -DISC_H),
+      new THREE.Vector2(DISC_R - 0.03, -DISC_H),
+      new THREE.Vector2(DISC_R, -DISC_H + 0.018),
+    ];
+    for (let i = 0; i <= 12; i++) {
+      const a = (i / 12) * (Math.PI / 2);
       pts.push(new THREE.Vector2(DISC_R - fr + Math.cos(a) * fr, -fr + Math.sin(a) * fr));
     }
-    pts.push(new THREE.Vector2(DISC_R * 0.5, 0), new THREE.Vector2(0.001, 0));
+    pts.push(new THREE.Vector2(DISC_R * 0.6, 0), new THREE.Vector2(DISC_R * 0.25, 0), new THREE.Vector2(0.001, 0));
     // Satin: soft sheen, weak environment term so it keeps the stage colour at grazing angles.
     this.discMat = new THREE.MeshPhysicalMaterial({
       color: 0x335566,
@@ -150,15 +160,30 @@ export class Configurator {
       specularIntensity: 0.12,
       envMapIntensity: 0.35, // no sheen: at this grazing angle it washes the disc out
     });
+    // Radial gradient on the top surface (lighter centre → darker edge) and a darker side band.
+    this.discMat.onBeforeCompile = (sh) => {
+      sh.uniforms.discR = { value: DISC_R };
+      sh.vertexShader = 'varying vec3 vDiscPos;\n' + sh.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\n  vDiscPos = position;');
+      sh.fragmentShader =
+        'varying vec3 vDiscPos;\nuniform float discR;\n' +
+        sh.fragmentShader.replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          float rr = clamp(length(vDiscPos.xz) / discR, 0.0, 1.0);
+          float topF = smoothstep(-0.03, -0.005, vDiscPos.y);
+          float grad = mix(1.22, 0.72, smoothstep(0.05, 1.0, rr));
+          diffuseColor.rgb *= mix(0.62, grad, topF);`
+        );
+    };
     this.disc = new THREE.Mesh(new THREE.LatheGeometry(pts, 160), this.discMat);
-    scene.add(this.disc);
+    this.pedestal.add(this.disc);
 
     // Thin bright edge highlight
     this.rimMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.55, toneMapped: false });
     const rim = new THREE.Mesh(new THREE.TorusGeometry(DISC_R - fr * 0.35, 0.0065, 6, 220), this.rimMat);
     rim.rotation.x = Math.PI / 2;
     rim.position.y = -fr * 0.35;
-    scene.add(rim);
+    this.pedestal.add(rim);
 
     // Baked soft shadow of the disc on the floor (all devices)
     this.floorShadow = new THREE.Mesh(
@@ -173,7 +198,7 @@ export class Configurator {
     );
     this.floorShadow.position.y = -DISC_H - 0.001;
     this.floorShadow.renderOrder = 2;
-    scene.add(this.floorShadow);
+    this.pedestal.add(this.floorShadow);
 
     // Soft mirrored floor (desktop only)
     if (!opts.isPhone) {
@@ -189,7 +214,7 @@ export class Configurator {
       this.reflector.material.depthWrite = false;
       this.reflector.material.uniforms.radius.value = DISC_R * 2.1;
       this.reflector.renderOrder = 1;
-      scene.add(this.reflector);
+      this.pedestal.add(this.reflector);
     }
 
     // Light ring that pulses outward on the disc
@@ -207,7 +232,7 @@ export class Configurator {
     this.ring.position.y = 0.004;
     this.ring.renderOrder = 3;
     this.ring.visible = false;
-    scene.add(this.ring);
+    this.pedestal.add(this.ring);
 
     // ---------------------------------------------------------------- shoe rig
     // rig (height) > spinner (variant spin) > tilter (sole pose) > model
@@ -242,6 +267,16 @@ export class Configurator {
       this.requestRender();
     });
     canvas.addEventListener('keydown', (e) => this.onKey(e));
+    // The page is a scroll story: a plain wheel scrolls the page; trackpad pinch (ctrl+wheel) zooms.
+    host.addEventListener(
+      'wheel',
+      (e) => {
+        if (!e.ctrlKey) e.stopPropagation();
+      },
+      { capture: true }
+    );
+    // Touch: horizontal drag rotates, vertical swipe scrolls the page, pinch zooms.
+    if (opts.coarse) canvas.style.touchAction = 'pan-y';
 
     // Cursor parallax (desktop, fine pointer only)
     if (opts.finePointer) {
@@ -322,6 +357,7 @@ export class Configurator {
     // Highest vertex (heel tab) – used to place the headline relative to the shoe.
     this.topPoint = highestPoint(model);
     this.localBox = new THREE.Box3().setFromObject(model);
+    this.silhouettePts = samplePoints(model, 2500);
 
     this.findHotspots();
     this.bakeContactShadow();
@@ -446,24 +482,31 @@ export class Configurator {
     // Framing: landscape is height-bound (big shoe), portrait is bound by the disc width.
     const t = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
     const narrow = aspect < 1;
+    const phone = w < 520;
+    // Phones: smaller disc so the shoe can dominate the narrow stage.
+    const ps = phone ? 0.86 : 1;
+    this.pedestal.scale.set(ps, 1, ps);
+    this.isPhoneLayout = phone;
     const halfH = narrow ? 1.5 : 1.34;
-    const halfW = DISC_R * (narrow ? 1.05 : 1.12);
+    const halfW = phone ? 1.36 : DISC_R * (narrow ? 1.05 : 1.12);
     const oldFit = this.fit;
     this.fit = Math.max(halfH / t, halfW / (t * aspect));
     this.controls.minDistance = this.fit * 0.45;
     this.controls.maxDistance = this.fit * 1.3;
     // Push the composition down a little so the headline has room above the shoe.
     // Phones: push down (headline sits above); tablets/desktop: lift up into the free space.
-    const offY = h * (w < 520 ? 0.11 : narrow ? -0.03 : -0.06);
-    this.camera.setViewOffset(w, h, 0, -offY, w, h);
-    this.camera.updateProjectionMatrix();
+    this.baseOffY = h * (phone ? 0.09 : narrow ? -0.03 : -0.06);
+    this.applyViewOffset();
 
     if (this.reflector) {
       const pr = this.renderer.getPixelRatio();
       this.reflector.getRenderTarget().setSize(Math.round(w * pr * 0.5), Math.round(h * pr * 0.5));
     }
 
-    if (force) {
+    if (this.story) {
+      this.story.stops = null; // rebuilt for the new framing
+      this.applyStory();
+    } else if (force) {
       this.setSpherical(this.viewSpherical('hero'));
     } else {
       const s = this.getSpherical();
@@ -511,7 +554,7 @@ export class Configurator {
     // Idle auto-rotate: pauses on interaction, resumes 4 s after.
     const idle = this.idle;
     const idleWanted =
-      motion && idle.enabled && idle.mode === 'free' && !idle.dragging && !this.camTween && now > idle.resumeAt;
+      motion && !this.story && idle.enabled && idle.mode === 'free' && !idle.dragging && !this.camTween && now > idle.resumeAt;
     idle.weight += ((idleWanted ? 1 : 0) - idle.weight) * Math.min(1, dt * 2.5);
     if (idle.weight > 0.001) {
       const s = this.getSpherical();
@@ -531,8 +574,9 @@ export class Configurator {
     if (Math.abs(p.tx - p.x) + Math.abs(p.ty - p.y) > 0.0005) active = true;
     this.opts.onParallax?.(p.x, p.y);
 
+    if (this.story) this.applyStory();
     this.updateRig();
-    this.controls.update();
+    if (!this.story) this.controls.update();
     this.render();
     if (active) this.requestRender();
     else this.last = 0;
@@ -607,7 +651,7 @@ export class Configurator {
       h.screen.x = s.x;
       h.screen.y = s.y;
       // Hidden during entrance/spin and while the shoe is lifted/tilted for the Sole view.
-      const shown = this.hotspotsReady && Math.abs(this.pose.tilt) < 0.05;
+      const shown = this.hotspotsReady && (this.story || Math.abs(this.pose.tilt) < 0.05);
       h.screen.a = shown ? THREE.MathUtils.smoothstep(facing, 0.08, 0.32) : 0;
     }
     this.centerScreen = this.toStage(_v2.set(0, this.rig.position.y, 0));
@@ -630,16 +674,187 @@ export class Configurator {
     return this.toStage(_v2.set(0, 0, 0));
   }
 
-  /** Stage-space y of the top of the shoe in the hero view (for headline placement). */
-  headlineAnchorY() {
-    if (!this.topPoint) return this.height * 0.4;
+  /**
+   * Stage-space y of the shoe's upper body edge in the hero view (for headline placement).
+   * Uses the silhouette (top edge per horizontal slice) and takes its median, so the thin
+   * heel tab doesn't count as "the top of the shoe".
+   */
+  headlineAnchorY(xMin = -Infinity, xMax = Infinity) {
+    if (!this.silhouettePts) return this.height * 0.4;
     const cam = this.camera.clone();
     const target = new THREE.Vector3(0, this.restY, 0);
     cam.position.setFromSpherical(this.viewSpherical('hero')).add(target);
     cam.lookAt(target);
     cam.updateMatrixWorld();
-    const p = _v2.copy(this.topPoint).add(target).project(cam);
-    return ((1 - p.y) / 2) * this.height;
+    const BINS = 24;
+    // Only the part of the shoe that sits under the given letters (stage px) counts.
+    const pts = this.silhouettePts
+      .map((p) => {
+        const v = _v2.copy(p).add(target).project(cam);
+        return [((v.x + 1) / 2) * this.width, ((1 - v.y) / 2) * this.height];
+      })
+      .filter(([x]) => x >= xMin && x <= xMax);
+    if (!pts.length) return this.height * 0.4;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    for (const [x] of pts) {
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+    }
+    const tops = new Array(BINS).fill(Infinity);
+    for (const [x, y] of pts) {
+      const b = Math.min(BINS - 1, Math.floor(((x - minX) / (maxX - minX)) * BINS));
+      tops[b] = Math.min(tops[b], y);
+    }
+    const valid = tops.filter(Number.isFinite).sort((a, b) => a - b);
+    // 20th percentile from the top: the collar counts, the thin heel tab spike doesn't.
+    return valid[Math.floor(valid.length * 0.2)];
+  }
+
+  // ================================================================ scroll story
+  applyViewOffset() {
+    const w = this.width;
+    const h = this.height;
+    this.camera.setViewOffset(w, h, -this.viewShift.x * w, -(this.baseOffY + this.viewShift.y * h), w, h);
+    this.camera.updateProjectionMatrix();
+  }
+
+  /** Camera stops of the story (0 = where the user was, 1 knit, 2 heel, 3 sole). */
+  buildStoryStops(start) {
+    const phone = this.isPhoneLayout;
+    const narrow = this.width / this.height < 1;
+    const centre = new THREE.Vector3(0, this.restY, 0);
+    const side = narrow ? 0 : 0.14; // shoe moves to one side, the panel takes the other
+    // Portrait tablets: shoe up, panel below it inside the stage. Phones: panels sit under the stage.
+    const shiftY = narrow && !phone ? -0.12 : 0;
+    const r = this.fit * (narrow ? 0.82 : 0.8);
+    const hs = (id) => this.hotspots.find((h) => h.id === id);
+    const detail = (h, x, dTheta, dPhi) => {
+      const n = h.normal;
+      return {
+        sph: new THREE.Spherical(r, clamp(Math.acos(clamp(n.y, -1, 1)) + dPhi, 0.9, 1.48), Math.atan2(n.x, n.z) + dTheta),
+        target: centre.clone().lerp(h.point.clone().add(centre), 0.55),
+        shift: { x, y: shiftY },
+        pose: { ...POSES.rest },
+      };
+    };
+    const knit = detail(hs('knit'), -side, 0.25, -0.12);
+    if (!narrow) knit.sph.radius = this.fit * 0.9; // keep the toe clear of the text panel
+    return [
+      start,
+      knit,
+      detail(hs('heel'), side, -0.55, -0.1),
+      {
+        sph: new THREE.Spherical(this.fit * (narrow ? 1.0 : 1.02), 1.5, 0.12),
+        target: new THREE.Vector3(0, this.restY + POSES.sole.lift, 0),
+        shift: { x: -side, y: shiftY },
+        pose: { ...POSES.sole },
+      },
+    ];
+  }
+
+  /** Drive the scene from the story position t ∈ [0, 3] (scrubbed by scroll). */
+  setStoryT(t) {
+    if (t <= 0.0001) {
+      if (this.story) this.endStory();
+      return;
+    }
+    if (!this.story) {
+      this.cancelCamera();
+      if (this.poseTween) this.tweens.delete(this.poseTween);
+      this.controls.enabled = false;
+      this.story = {
+        t,
+        stops: null,
+        start: {
+          sph: this.getSpherical(),
+          target: this.controls.target.clone(),
+          shift: { x: 0, y: 0 },
+          pose: { ...this.pose },
+        },
+      };
+    }
+    this.story.t = t;
+    this.requestRender();
+  }
+
+  endStory() {
+    const start = this.story.start;
+    this.story = null;
+    this.viewShift = { x: 0, y: 0 };
+    this.applyViewOffset();
+    this.controls.target.copy(start.target);
+    this.setSpherical(start.sph);
+    Object.assign(this.pose, start.pose);
+    this.controls.enabled = true;
+    this.controls.update();
+    this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
+    this.requestRender();
+  }
+
+  applyStory() {
+    const st = this.story;
+    if (!st.stops) st.stops = this.buildStoryStops(st.start);
+    const t = clamp(st.t, 0, st.stops.length - 1);
+    const i = Math.min(Math.floor(t), st.stops.length - 2);
+    const a = st.stops[i];
+    const b = st.stops[i + 1];
+    const e = ease.inOutCubic(t - i);
+    const lerp = (x, y) => x + (y - x) * e;
+    this.controls.target.lerpVectors(a.target, b.target, e);
+    this.setSpherical(
+      new THREE.Spherical(
+        lerp(a.sph.radius, b.sph.radius),
+        lerp(a.sph.phi, b.sph.phi),
+        a.sph.theta + wrapAngle(b.sph.theta - a.sph.theta) * e
+      )
+    );
+    this.viewShift = { x: lerp(a.shift.x, b.shift.x), y: lerp(a.shift.y, b.shift.y) };
+    this.applyViewOffset();
+    this.pose.lift = lerp(a.pose.lift, b.pose.lift);
+    this.pose.tilt = lerp(a.pose.tilt, b.pose.tilt);
+  }
+
+  /** Render one transparent thumbnail per variant (shoe only, hero angle). Returns object URLs. */
+  async renderThumbnails(w = 640, h = 420) {
+    const r = this.renderer;
+    const prevPR = r.getPixelRatio();
+    const prevVariant = this.currentVariant;
+    const cam = new THREE.PerspectiveCamera(FOV, w / h, 0.1, 100);
+    const target = new THREE.Vector3(0, this.restY, 0);
+    const t = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
+    const dist = Math.max(0.8 / t, 1.34 / (t * (w / h)));
+    cam.position.setFromSpherical(new THREE.Spherical(dist, 1.4, -0.55)).add(target);
+    cam.lookAt(target);
+    cam.updateMatrixWorld();
+    const wasVisible = this.rig.visible;
+    this.pedestal.visible = false;
+    this.rig.visible = true;
+    this.updateRig();
+    this.shadow.material.opacity = 0.7;
+    r.setPixelRatio(1);
+    r.setSize(w * 2, h * 2, false);
+    const saved = this.camera; // render() places the lights from this.camera
+    this.camera = cam;
+    const urls = [];
+    for (const v of this.variants) {
+      this.applyVariant(v.index);
+      this.renderer.render(this.scene, cam);
+      const c = document.createElement('canvas');
+      c.width = w * 2;
+      c.height = h * 2;
+      c.getContext('2d').drawImage(r.domElement, 0, 0);
+      const blob = await new Promise((res) => c.toBlob(res, 'image/png'));
+      urls.push(URL.createObjectURL(blob));
+    }
+    this.camera = saved;
+    this.pedestal.visible = true;
+    this.rig.visible = wasVisible;
+    this.applyVariant(prevVariant);
+    r.setPixelRatio(prevPR);
+    r.setSize(this.width, this.height, false);
+    this.render();
+    return urls;
   }
 
   // ================================================================ camera
@@ -884,6 +1099,17 @@ export class Configurator {
     const pr = Math.min(scale, maxSide / Math.max(this.width, this.height));
     r.setPixelRatio(pr);
     r.setSize(this.width, this.height, false);
+    const story = this.story;
+    if (story) {
+      // Outside the hero, save the hero composition the user left, not the story close-up.
+      this.story = null;
+      this.viewShift = { x: 0, y: 0 };
+      this.applyViewOffset();
+      this.controls.target.copy(story.start.target);
+      this.setSpherical(story.start.sph);
+      this.pose.lift = story.start.pose.lift;
+      this.pose.tilt = story.start.pose.tilt;
+    }
     this.updateRig();
     this.render();
     const src = r.domElement;
@@ -895,6 +1121,10 @@ export class Configurator {
     ctx.drawImage(src, 0, 0);
     r.setPixelRatio(prevPR);
     r.setSize(this.width, this.height, false);
+    if (story) {
+      this.story = story;
+      this.applyStory();
+    }
     this.render();
     return new Promise((res) => out.toBlob(res, 'image/png'));
   }
@@ -952,6 +1182,21 @@ function radialTexture(stops) {
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, 256, 256);
   return new THREE.CanvasTexture(c);
+}
+
+/** Every n-th vertex of the model (shoe-centred space), for silhouette estimates. */
+function samplePoints(root, max) {
+  const out = [];
+  root.updateMatrixWorld(true);
+  root.traverse((o) => {
+    if (!o.isMesh) return;
+    const pos = o.geometry.attributes.position;
+    const step = Math.max(1, Math.floor(pos.count / max));
+    for (let i = 0; i < pos.count; i += step) {
+      out.push(new THREE.Vector3().fromBufferAttribute(pos, i).applyMatrix4(o.matrixWorld));
+    }
+  });
+  return out;
 }
 
 function highestPoint(root) {
