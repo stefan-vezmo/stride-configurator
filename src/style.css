@@ -264,8 +264,9 @@ button:disabled {
   pointer-events: none;
 }
 .in-story .hs-label,
-.in-story .leaders {
-  visibility: hidden;
+.in-story .leaders,
+.in-story .hotspot:not(.is-glow) {
+  visibility: hidden; /* story: only the current step's dot, no orphan dots on the sole/disc */
 }
 .in-story .canvas-host canvas {
   cursor: default;
@@ -948,6 +949,11 @@ button:disabled {
   z-index: 4;
   pointer-events: none;
 }
+/* Story text on the light colourway tints: solid near-black, no translucency (WCAG AA on every stop). */
+[data-tone='light'] .story-panels {
+  --ink: #111111;
+  --ink-soft: #333333;
+}
 .story-panel {
   position: absolute;
   top: 50%;
@@ -1263,8 +1269,8 @@ button:disabled {
     right: auto;
     bottom: auto;
     color: var(--page-ink);
-    --ink: #111214;
-    --ink-soft: rgba(17, 18, 20, 0.62);
+    --ink: #111111;
+    --ink-soft: #333333;
   }
   .story-panel {
     top: 10px;

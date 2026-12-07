@@ -9,7 +9,9 @@ import { VerticalBlurShader } from 'three/addons/shaders/VerticalBlurShader.js';
 
 // ---- World constants. The shoe is normalised to SHOE_LEN (≈ 30 cm real) → 1 cm ≈ 0.077 units.
 const SHOE_LEN = 2.3;
-const DISC_R = SHOE_LEN * 0.65; // diameter = 1.3 × shoe length
+const DISC_R = SHOE_LEN * 0.6; // diameter = 1.2 × shoe length: sits just under the shoe
+// Camera framing keeps the previous disc size as its reference, so the shoe isn't re-framed.
+const FRAME_R = SHOE_LEN * 0.65;
 const DISC_H = 0.065;
 const FLOAT = 0.155; // ≈ 2 cm above the disc
 const HOVER_AMP = 0.023; // ±3 mm → 6 mm travel
@@ -20,12 +22,15 @@ const FOV = 18; // long lens: flatter, product-photo perspective
 const PARALLAX_MAX = THREE.MathUtils.degToRad(3);
 const TAU = Math.PI * 2;
 
-/** Camera presets (theta: azimuth from +Z, toe points +X; phi: polar angle from +Y). */
+/**
+ * Camera presets (theta: azimuth from +Z, toe points -X; phi: polar angle from +Y).
+ * Rest (hero) = clean side profile with the toe pointing left; every return to rest ends here.
+ */
 export const VIEWS = {
-  hero: { theta: -0.55, phi: 1.43, zoom: 1 },
+  hero: { theta: 0, phi: 1.44, zoom: 1 },
   side: { theta: 0, phi: 1.44, zoom: 1 },
-  front: { theta: Math.PI / 2, phi: 1.32, zoom: 0.92 },
-  back: { theta: -Math.PI / 2, phi: 1.32, zoom: 0.92 },
+  front: { theta: -Math.PI / 2, phi: 1.32, zoom: 0.92 },
+  back: { theta: Math.PI / 2, phi: 1.32, zoom: 0.92 },
   sole: { theta: 0, phi: 1.5, zoom: 0.98, pose: 'sole' },
 };
 
@@ -36,10 +41,11 @@ const POSES = {
 };
 
 /** Hotspots: rays (in shoe-centred space) that find surface points on the mesh. */
+// Toe is at -X. The heel ray comes in at an angle so its dot still faces the side-view camera.
 const HOTSPOTS = [
-  { id: 'heel', origin: [-4, 0.02, 0], dir: [1, 0, 0] },
-  { id: 'knit', origin: [0.35, 0.14, 4], dir: [0, 0, -1] },
-  { id: 'sole', origin: [0.15, -0.44, 4], dir: [0, 0, -1] },
+  { id: 'heel', origin: [4, 0.02, 1.1], dir: [-1, 0, -0.28] },
+  { id: 'knit', origin: [-0.25, -0.1, 4], dir: [0, 0, -1] },
+  { id: 'sole', origin: [-0.15, -0.44, 4], dir: [0, 0, -1] },
 ];
 
 const ease = {
@@ -91,6 +97,7 @@ export class Configurator {
     this.idle = { enabled: false, mode: 'free', resumeAt: 0, weight: 0, dragging: false };
     this.parallax = { x: 0, y: 0, tx: 0, ty: 0 };
     this.hotspotsReady = false;
+    this.atRest = true; // camera not moved by the user since load / Reset (idle spin doesn't count)
     this.story = null; // { t, start, stops } while the scroll story is active
     this.viewShift = { x: 0, y: 0 };
     this.baseOffY = 0;
@@ -322,6 +329,7 @@ export class Configurator {
     const box = new THREE.Box3().setFromObject(model);
     const size = box.getSize(new THREE.Vector3());
     model.scale.multiplyScalar(SHOE_LEN / Math.max(size.x, size.z));
+    model.rotation.y = Math.PI; // toe → -X, so the side view shows the shoe toe-left
     model.updateMatrixWorld(true);
     box.setFromObject(model);
     model.position.sub(box.getCenter(new THREE.Vector3()));
@@ -484,11 +492,12 @@ export class Configurator {
     const narrow = aspect < 1;
     const phone = w < 520;
     // Phones: smaller disc so the shoe can dominate the narrow stage.
-    const ps = phone ? 0.86 : 1;
+    // (Phone disc keeps its previous on-screen size: 0.86 of the old 1.3× disc.)
+    const ps = phone ? (0.86 * FRAME_R) / DISC_R : 1;
     this.pedestal.scale.set(ps, 1, ps);
     this.isPhoneLayout = phone;
     const halfH = narrow ? 1.5 : 1.34;
-    const halfW = phone ? 1.36 : DISC_R * (narrow ? 1.05 : 1.12);
+    const halfW = phone ? 1.36 : FRAME_R * (narrow ? 1.05 : 1.12);
     const oldFit = this.fit;
     this.fit = Math.max(halfH / t, halfW / (t * aspect));
     this.controls.minDistance = this.fit * 0.45;
@@ -694,7 +703,8 @@ export class Configurator {
         return [((v.x + 1) / 2) * this.width, ((1 - v.y) / 2) * this.height];
       })
       .filter(([x]) => x >= xMin && x <= xMax);
-    if (!pts.length) return this.height * 0.4;
+    // A thin sliver of the shoe (e.g. just the heel edge) under the letters doesn't count.
+    if (pts.length < this.silhouettePts.length * 0.05) return this.height * 0.4;
     let minX = Infinity;
     let maxX = -Infinity;
     for (const [x] of pts) {
@@ -738,12 +748,15 @@ export class Configurator {
         pose: { ...POSES.rest },
       };
     };
-    const knit = detail(hs('knit'), -side, 0.25, -0.12);
-    if (!narrow) knit.sph.radius = this.fit * 0.9; // keep the toe clear of the text panel
+    // Swing toward the toe (-X), so the heel recedes and stays clear of the text panel.
+    const knit = detail(hs('knit'), -side, -0.25, -0.12);
+    if (!narrow) knit.sph.radius = this.fit * 0.9; // keep the shoe clear of the text panel
+    const heel = detail(hs('heel'), side, 0, -0.1);
+    heel.sph.theta = Math.PI / 2 - 0.55; // rear three-quarter, independent of the angled heel ray
     return [
       start,
       knit,
-      detail(hs('heel'), side, -0.55, -0.1),
+      heel,
       {
         sph: new THREE.Spherical(this.fit * (narrow ? 1.0 : 1.02), 1.5, 0.12),
         target: new THREE.Vector3(0, this.restY + POSES.sole.lift, 0),
@@ -789,6 +802,11 @@ export class Configurator {
     this.controls.enabled = true;
     this.controls.update();
     this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
+    // Camera untouched by the user (only the idle spin moved it): settle back on the rest side view.
+    if (this.atRest) {
+      this.idle.mode = 'free';
+      this.animateCamera(this.viewSpherical('hero'), { duration: 700, target: new THREE.Vector3(0, this.restY, 0) });
+    }
     this.requestRender();
   }
 
@@ -824,7 +842,7 @@ export class Configurator {
     const target = new THREE.Vector3(0, this.restY, 0);
     const t = Math.tan(THREE.MathUtils.degToRad(FOV / 2));
     const dist = Math.max(0.8 / t, 1.34 / (t * (w / h)));
-    cam.position.setFromSpherical(new THREE.Spherical(dist, 1.4, -0.55)).add(target);
+    cam.position.setFromSpherical(new THREE.Spherical(dist, VIEWS.hero.phi, VIEWS.hero.theta)).add(target);
     cam.lookAt(target);
     cam.updateMatrixWorld();
     const wasVisible = this.rig.visible;
@@ -933,6 +951,7 @@ export class Configurator {
 
   reset() {
     this.goTo('hero');
+    this.atRest = true;
     this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
   }
 
@@ -951,6 +970,7 @@ export class Configurator {
   }
 
   interact() {
+    this.atRest = false;
     this.cancelCamera();
     this.idle.resumeAt = performance.now() + IDLE_RESUME_MS;
     this.opts.onInteract?.();
