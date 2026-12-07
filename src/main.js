@@ -9,6 +9,7 @@ import './style.css';
 import { Configurator } from './configurator.js';
 import { initStory } from './story.js';
 import { themeFor, gradientCSS, paintGradient } from './themes.js';
+import { initSizes, createCart } from './cart.js';
 
 const $ = (s) => document.querySelector(s);
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -54,7 +55,6 @@ phoneMQ.addEventListener('change', () => {
   placePanels();
   window.dispatchEvent(new Event('resize'));
 });
-const toastEl = $('.toast');
 const leaders = [...document.querySelectorAll('.leaders line')];
 const hotspotEls = [...document.querySelectorAll('.hotspot')].map((el) => ({
   el,
@@ -107,6 +107,12 @@ function layoutHeadline() {
 }
 
 // ------------------------------------------------------------ hotspots (DOM overlay driven by the 3D projection)
+/** Tops of the floating hero cards (stage px): labels stay above the card on their side. */
+let cardTops = { left: Infinity, right: Infinity };
+function measureCards() {
+  cardTops = { left: $('.card-swatches').offsetTop, right: $('.card-buy').offsetTop };
+}
+
 function updateHotspots() {
   const hs = cfg?.hotspots;
   if (!hs) return;
@@ -147,8 +153,8 @@ function updateHotspots() {
       lx = side > 0 ? Math.max(lx, r.right - 30) : Math.min(lx, r.left + 30 - e.w);
     }
     lx = Math.min(Math.max(10, lx), rightLimit - e.w);
-    // Desktop: keep labels above the floating cards.
-    const bottomLimit = narrow ? H - 10 : H - 236;
+    // Desktop: keep labels above the floating card on their side.
+    const bottomLimit = narrow ? H - 10 : (lx + e.w / 2 < W / 2 ? cardTops.left : cardTops.right) - 12;
     const ly = Math.min(Math.max(10, ay - e.h / 2), bottomLimit - e.h);
     e.dot.style.transform = `translate3d(${x}px, ${y}px, 0)`;
     e.label.style.transform = `translate3d(${lx}px, ${ly}px, 0)`;
@@ -198,6 +204,7 @@ cfg = new Configurator($('.canvas-host'), {
   onInteract: firstInteraction,
   onRender: updateHotspots,
   onLayout: () => {
+    measureCards();
     layoutHeadline();
     hotspotEls.forEach((e) => (e.w = 0));
   },
@@ -341,15 +348,29 @@ document.querySelectorAll('[data-view]').forEach((b) =>
 );
 resetBtn.addEventListener('click', () => cfg.reset());
 
-let toastTimer = 0;
-function toast(msg) {
-  toastEl.textContent = msg;
-  toastEl.classList.add('is-visible');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => toastEl.classList.remove('is-visible'), 2600);
+// ------------------------------------------------------------ demo bag (size → add to bag → mini cart)
+let thumbs = [];
+let modelReady = false;
+const sizeMeta = $('#size-meta');
+const closingSize = $('#closing-size');
+const sizes = initSizes($('.sizes'), (size) => {
+  sizeMeta.textContent = `EU ${size}`;
+  closingSize.textContent = `EU ${size}`;
+  updateBagButtons();
+});
+/** Add to bag stays disabled until a size is picked (and the model, i.e. the colourways, has loaded). */
+function updateBagButtons() {
+  const ok = modelReady && sizes.get() != null;
+  bagBtn.disabled = bagBtn2.disabled = !ok;
 }
-bagBtn.addEventListener('click', () => toast('Demo – no real shop'));
-bagBtn2.addEventListener('click', () => toast('Demo – no real shop'));
+const cart = createCart({ dialog: $('#cart'), bagButton: $('#bag-btn'), countEl: $('.bag-count'), motion });
+function addToBag() {
+  const i = current;
+  const v = cfg.variants[i];
+  cart.add({ variant: v.label, size: sizes.get(), thumb: thumbs[i], bg: gradientCSS(themeFor(v.name, v.color)) });
+}
+bagBtn.addEventListener('click', addToBag);
+bagBtn2.addEventListener('click', addToBag);
 
 async function saveImage(btn) {
   if (!theme) return;
@@ -390,7 +411,7 @@ function scrollToTop() {
   });
 }
 
-function buildPairs(thumbs) {
+function buildPairs() {
   pairGrid.innerHTML = '';
   cfg.variants.forEach((v, i) => {
     const th = themeFor(v.name, v.color);
@@ -443,11 +464,15 @@ function setProgress(p) {
   setProgress(1);
   buildSwatches();
   $('#variant-count-hero').textContent = String(cfg.variants.length);
-  buildPairs(await cfg.renderThumbnails());
+  thumbs = await cfg.renderThumbnails();
+  buildPairs();
   if (cfg.variants.length) await selectVariant(0, { instant: true });
   await document.fonts.ready;
+  measureCards();
   layoutHeadline();
-  [saveBtn, bagBtn, resetBtn, saveBtn2, bagBtn2].forEach((b) => (b.disabled = false));
+  [saveBtn, resetBtn, saveBtn2].forEach((b) => (b.disabled = false));
+  modelReady = true;
+  updateBagButtons();
   story = initStory({ cfg, root, stage, motion, narrow: isNarrow });
   story.setTheme(theme);
   root.classList.add('is-ready');

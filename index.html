@@ -20,7 +20,7 @@
         <a href="#support">Support</a>
       </nav>
       <div class="capsule">
-        <button type="button" class="icon-btn" aria-label="Bag (demo)">
+        <button type="button" class="icon-btn bag-btn" id="bag-btn" aria-label="Bag, empty (demo)" aria-haspopup="dialog" aria-controls="cart">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8h12l-1 12H7L6 8Z" /><path d="M9 8V7a3 3 0 0 1 6 0v1" /></svg>
           <span class="bag-count" aria-hidden="true" hidden>0</span>
         </button>
@@ -140,6 +140,11 @@
           <span class="swatch-placeholder" aria-hidden="true"></span>
           <span class="swatch-placeholder" aria-hidden="true"></span>
         </div>
+        <div class="card-head card-head-sizes">
+          <p class="card-label" id="size-label">Size · EU</p>
+          <p class="card-meta" id="size-meta">Select a size</p>
+        </div>
+        <div class="sizes" role="radiogroup" aria-labelledby="size-label" aria-describedby="size-meta"></div>
       </div>
 
       <div class="card card-buy glass">
@@ -171,7 +176,7 @@
       <p class="section-kicker">Stride Studio</p>
       <h2 class="closing-title" id="closing-title">Stride Runner 01</h2>
       <p class="closing-price">€149 · <span>Demo</span></p>
-      <p class="closing-variant">Currently in <strong id="closing-variant">Midnight</strong></p>
+      <p class="closing-variant">Currently in <strong id="closing-variant">Midnight</strong> · <span id="closing-size">pick a size on the stage above</span></p>
       <div class="closing-actions">
         <button type="button" class="btn btn-primary btn-lg" id="add-to-bag-2" disabled>Add to bag</button>
         <button type="button" class="btn btn-secondary btn-lg" id="save-image-2" disabled>
@@ -181,7 +186,26 @@
       </div>
     </section>
 
-    <div class="toast" role="status" aria-live="polite"></div>
+    <dialog class="cart" id="cart" aria-labelledby="cart-title">
+      <div class="cart-scrim" data-cart-close aria-hidden="true"></div>
+      <section class="cart-panel">
+        <header class="cart-head">
+          <h2 class="cart-title" id="cart-title">Your bag</h2>
+          <span class="tag">Demo store</span>
+          <button type="button" class="icon-btn cart-close" data-cart-close aria-label="Close bag">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg>
+          </button>
+        </header>
+        <ul class="cart-lines" aria-label="Items in your bag"></ul>
+        <p class="cart-empty">Your bag is empty.</p>
+        <footer class="cart-foot">
+          <p class="cart-subtotal"><span>Subtotal</span> <span class="cart-subtotal-value" aria-live="polite">€0</span></p>
+          <p class="cart-fine">Demo prices. No shipping, taxes or payment.</p>
+          <button type="button" class="btn btn-primary cart-checkout">Checkout</button>
+          <p class="cart-note" role="status"></p>
+        </footer>
+      </section>
+    </dialog>
 
     <footer class="site-footer" id="support">
       <p>Demo project by Vezmo – fictional brand. Not a real product or shop.</p>
