@@ -957,7 +957,7 @@ button:disabled {
 .story-panel {
   position: absolute;
   top: 50%;
-  width: min(420px, 33%);
+  width: min(360px, 28%); /* desktop: kept narrow so the text stays clear of the shoe and disc */
   margin-top: -150px;
   opacity: 0;
   visibility: hidden;
@@ -998,7 +998,7 @@ button:disabled {
 }
 .story-copy {
   margin: 0;
-  max-width: 34ch;
+  max-width: 36ch;
   font-size: var(--fs-lead);
   line-height: 1.5;
   color: var(--ink-soft);

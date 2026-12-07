@@ -18,19 +18,20 @@ const HOVER_AMP = 0.023; // ±3 mm → 6 mm travel
 const HOVER_PERIOD = 4;
 const IDLE_PERIOD = 40; // one turn per 40 s
 const IDLE_RESUME_MS = 4000;
+const IDLE_START_MS = 4000; // after landing: side view holds this long before the idle spin
 const FOV = 18; // long lens: flatter, product-photo perspective
 const PARALLAX_MAX = THREE.MathUtils.degToRad(3);
 const TAU = Math.PI * 2;
 
 /**
- * Camera presets (theta: azimuth from +Z, toe points -X; phi: polar angle from +Y).
- * Rest (hero) = clean side profile with the toe pointing left; every return to rest ends here.
+ * Camera presets (theta: azimuth from +Z, toe points +X; phi: polar angle from +Y).
+ * Rest (hero) = clean lateral side profile ("//FOAM" sole print), toe pointing right; every return to rest ends here.
  */
 export const VIEWS = {
   hero: { theta: 0, phi: 1.44, zoom: 1 },
   side: { theta: 0, phi: 1.44, zoom: 1 },
-  front: { theta: -Math.PI / 2, phi: 1.32, zoom: 0.92 },
-  back: { theta: Math.PI / 2, phi: 1.32, zoom: 0.92 },
+  front: { theta: Math.PI / 2, phi: 1.32, zoom: 0.92 },
+  back: { theta: -Math.PI / 2, phi: 1.32, zoom: 0.92 },
   sole: { theta: 0, phi: 1.5, zoom: 0.98, pose: 'sole' },
 };
 
@@ -41,11 +42,11 @@ const POSES = {
 };
 
 /** Hotspots: rays (in shoe-centred space) that find surface points on the mesh. */
-// Toe is at -X. The heel ray comes in at an angle so its dot still faces the side-view camera.
+// Toe is at +X. The heel ray comes in at an angle so its dot still faces the side-view camera.
 const HOTSPOTS = [
-  { id: 'heel', origin: [4, 0.02, 1.1], dir: [-1, 0, -0.28] },
-  { id: 'knit', origin: [-0.25, -0.1, 4], dir: [0, 0, -1] },
-  { id: 'sole', origin: [-0.15, -0.44, 4], dir: [0, 0, -1] },
+  { id: 'heel', origin: [-4, 0.02, 1.2], dir: [1, 0, -0.35] },
+  { id: 'knit', origin: [0.55, -0.2, 4], dir: [0, 0, -1] },
+  { id: 'sole', origin: [-0.2, -0.44, 4], dir: [0, 0, -1] },
 ];
 
 const ease = {
@@ -329,7 +330,6 @@ export class Configurator {
     const box = new THREE.Box3().setFromObject(model);
     const size = box.getSize(new THREE.Vector3());
     model.scale.multiplyScalar(SHOE_LEN / Math.max(size.x, size.z));
-    model.rotation.y = Math.PI; // toe → -X, so the side view shows the shoe toe-left
     model.updateMatrixWorld(true);
     box.setFromObject(model);
     model.position.sub(box.getCenter(new THREE.Vector3()));
@@ -748,11 +748,15 @@ export class Configurator {
         pose: { ...POSES.rest },
       };
     };
-    // Swing toward the toe (-X), so the heel recedes and stays clear of the text panel.
-    const knit = detail(hs('knit'), -side, -0.25, -0.12);
+    // Swing toward the toe (+X), so the heel recedes and stays clear of the text panel.
+    // Framed on the shoe centre (the framing this step has always had), not on the knit dot.
+    const knit = detail({ point: new THREE.Vector3(), normal: new THREE.Vector3(0, 0, 1) }, narrow ? 0 : -0.17, 0.25, -0.12);
     if (!narrow) knit.sph.radius = this.fit * 0.9; // keep the shoe clear of the text panel
-    const heel = detail(hs('heel'), side, 0, -0.1);
-    heel.sph.theta = Math.PI / 2 - 0.55; // rear three-quarter, independent of the angled heel ray
+    // Heel close-up: the disc reaches far toward the left-hand panel, so this stop sits further
+    // right and a little further back than the others (desktop only).
+    const heel = detail(hs('heel'), narrow ? 0 : 0.24, 0, -0.1);
+    heel.sph.theta = -Math.PI / 2 - 0.55; // rear three-quarter, independent of the angled heel ray
+    if (!narrow) heel.sph.radius = this.fit * 0.9;
     return [
       start,
       knit,
@@ -1020,7 +1024,7 @@ export class Configurator {
     const finish = () => {
       this.hotspotsReady = true;
       this.idle.enabled = true;
-      this.idle.resumeAt = performance.now() + 1500;
+      this.idle.resumeAt = performance.now() + IDLE_START_MS; // hold the side view first
       onDone?.();
       this.requestRender();
     };
